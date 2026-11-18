@@ -213,6 +213,14 @@ def main():
           any(p["itemId"] == "200381" for p in view.get("potions") or []),
           str(view.get("potions"))[:80])
     check("_bag_view loaded=True", view.get("loaded") is True)
+    # 8) 全量列表: items 含所有 count>0 的道具, 带分类
+    cats = {it["itemId"]: it["cat"] for it in view.get("items") or []}
+    check("_bag_view items 是全量列表(含杂项 999999)",
+          cats.get("999999") == "other" and len(view.get("items") or []) == 3,
+          str(cats))
+    check("_bag_view 分类正确(shield/stamina)",
+          cats.get("200411") == "shield" and cats.get("200381") == "stamina",
+          str(cats))
     try:
         os.unlink(cok_stamina.bag_path(uid3))
     except OSError:

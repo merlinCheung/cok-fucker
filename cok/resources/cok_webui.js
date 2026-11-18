@@ -389,6 +389,7 @@ const TAB_KEY='cokTab';
 const TAB_META={
   dash:{title:'看板', sub:'只读监控 · 事件流'},
   ops: {title:'功能', sub:'领奖 · 加速 · 打怪 · 扫描'},
+  bag: {title:'背包', sub:'login.init 实时快照 · 按账号隔离'},
 };
 /* 侧栏在窄屏是抽屉, 切页后自动收起(否则挡住内容) */
 function closeNav(){
@@ -399,10 +400,11 @@ function closeNav(){
 function syncTabTop(){ /* 保留空实现: 老调用点仍在, 新布局不需要吸顶偏移 */ }
 window.addEventListener('resize', syncTabTop);
 function switchTab(name){
-  name=(name==='ops')?'ops':'dash';
-  const dash=$('paneDash'), ops=$('paneOps');
-  if(dash) dash.style.display=(name==='dash')?'':'none';
-  if(ops)  ops.style.display =(name==='ops') ?'':'none';
+  if(!TAB_META[name]) name='dash';
+  ['dash','ops','bag'].forEach(n=>{
+    const p=$('pane'+(n[0].toUpperCase()+n.slice(1)));
+    if(p) p.style.display=(n===name)?'':'none';
+  });
   document.querySelectorAll('.navItem').forEach(t=>{
     t.classList.toggle('active', t.dataset.tab===name);
   });
@@ -429,10 +431,11 @@ document.addEventListener('click',(e)=>{
   }
   if(e.target.closest && e.target.closest('#scrim')) closeNav();
 });
-/* 某个卡片在哪个 Tab 里(今日待办在看板, 其余操作卡在功能) */
+/* 某个卡片在哪个 Tab 里(今日待办在看板, 背包卡在背包, 其余操作卡在功能) */
 function tabOf(id){
   const el=document.getElementById(id);
   if(el && el.closest('#paneOps')) return 'ops';
+  if(el && el.closest('#paneBag')) return 'bag';
   return 'dash';
 }
 
@@ -1180,11 +1183,13 @@ function renderItems(st){
   }
 }
 
+/* ---------------- 背包(login.init 实时快照, 按账号隔离) ---------------- */
+let BAG_CAT='all';     // all / shield / stamina / other
+const CAT_TXT={shield:'保护罩',stamina:'体力药水',other:'其他'};
 function renderBag(st){
-  // 背包卡: login.init 实时快照, 按账号隔离, 开罩/喝药共享同一份数据
+  // 背包 Tab: 全量道具列表。数据来源 login.init 快照, 开罩/喝药共享同一份
   const bag=st.bag||{};
   const hint=$('bagCardHint');
-  const put=(id,html)=>{ const e=$(id); if(e) e.innerHTML=html; };
   if(hint){
     if(bag.refreshing){
       hint.innerHTML='<span class="tag">拉取中…（login.init 约 45 秒）</span>';
@@ -1193,20 +1198,53 @@ function renderBag(st){
     }else{
       const age=Date.now()/1000-(bag.at||0);
       const ageTxt=age>3600?('（'+Math.floor(age/3600)+' 小时前）'):(age>60?('（'+Math.floor(age/60)+' 分钟前）'):'（刚刚）');
-      hint.textContent='共 '+(bag.total||0)+' 种道具 · '+hhmmss((bag.at||0))+' 拉取 '+ageTxt;
+      hint.textContent='快照 '+hhmmss(bag.at/1000)+' 拉取 '+ageTxt;
     }
   }
-  const shields=(bag.shields||[]);
-  put('bagShields', shields.length
-    ? ('<b>保护罩</b>：'+shields.map(x=>esc(x.name)+(x.duration?('('+esc(x.duration)+')'):'')+' ×'+x.count).join('、'))
-    : (bag.loaded?'<b>保护罩</b>：<span class="tag">无</span>':''));
-  const potions=(bag.potions||[]);
-  put('bagPotions', potions.length
-    ? ('<b>体力药水</b>：'+potions.map(x=>esc(x.name)+'(+'+x.gain+') ×'+x.count).join('、'))
-    : (bag.loaded?'<b>体力药水</b>：<span class="tag">无</span>':''));
+  const all=bag.items||[];
+  const shown=(BAG_CAT==='all')?all:all.filter(x=>x.cat===BAG_CAT);
+  const cnt=$('bagCount');
+  if(cnt) cnt.textContent='显示 '+shown.length+' / '+all.length+' 种';
   const sum=$('sumBag');
-  if(sum) sum.textContent=bag.loaded?((shields.length+potions.length)+' 项关键道具'):'';
+  if(sum) sum.textContent=bag.loaded?(all.length+' 种'):'';
+  // Tab 角标: 没拉过时提示"!"
+  const tabCnt=$('tabBagCnt');
+  if(tabCnt){
+    if(!bag.loaded){ tabCnt.style.display=''; tabCnt.textContent='!'; }
+    else if(bag.refreshing){ tabCnt.style.display=''; tabCnt.textContent='…'; }
+    else tabCnt.style.display='none';
+  }
+  const box=$('bagList');
+  if(!box) return;
+  const sig=all.map(x=>x.itemId+':'+x.count).join(',')+'|'+BAG_CAT;
+  if(box.dataset.sig===sig) return;
+  box.dataset.sig=sig;
+  if(!all.length){
+    box.innerHTML=bag.loaded
+      ? '<div class="empty">背包是空的(或全部道具数量为 0)</div>'
+      : '<div class="empty">还没有背包数据 —— 点右上角「刷新背包」拉一次(login.init 约 45 秒)</div>';
+    return;
+  }
+  if(!shown.length){
+    box.innerHTML='<div class="empty">该分类下没有道具</div>';
+    return;
+  }
+  box.innerHTML='<table class="sqtable"><thead><tr><th>道具</th><th>分类</th><th>数量</th></tr></thead><tbody>'
+    + shown.map(x=>
+        '<tr><td>'+esc(x.name)+'</td>'
+        +'<td><span class="tag '+(x.cat==='shield'?'good':(x.cat==='stamina'?'warn':''))+'">'+esc(CAT_TXT[x.cat]||x.cat)+'</span></td>'
+        +'<td>'+fmt(x.count)+'</td></tr>').join('')
+    + '</tbody></table>';
 }
+/* 分类筛选 chip */
+document.addEventListener('click',(e)=>{
+  const c=e.target.closest && e.target.closest('[data-bagcat]');
+  if(!c) return;
+  BAG_CAT=c.dataset.bagcat;
+  document.querySelectorAll('[data-bagcat]').forEach(x=>x.classList.toggle('on',x===c));
+  const box=$('bagList'); if(box) box.dataset.sig='';   // 强制重渲
+  if(S&&S.state) renderBag(S.state);
+});
 
 function renderShield(st){
   const sh=st.shield||{};
@@ -3169,6 +3207,7 @@ document.addEventListener('keydown',(e)=>{
   if(k==='L'){ goTo('cardLocate'); $('inpLocate').focus(); e.preventDefault(); return; }
   if(k==='1'){ switchTab('dash'); e.preventDefault(); return; }
   if(k==='2'){ switchTab('ops'); e.preventDefault(); return; }
+  if(k==='3'){ switchTab('bag'); e.preventDefault(); return; }
   if(k==='F'){
     // 折叠/展开**当前可见 Tab** 里的卡(隐藏页的卡不动, 否则切回去全是折的)
     const pane=document.querySelector('.tabpane:not([style*="display:none"]):not([style*="display: none"])')||document;

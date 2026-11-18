@@ -3568,6 +3568,7 @@ class Engine(object):
 
         info: {"total": 背包条目数, "shield": N 种保护罩道具, "at": ts}
         """
+        t0 = time.time()
         with self.op_lock:
             cli = self.daemon.client
             if cli is None:
@@ -3575,7 +3576,9 @@ class Engine(object):
             try:
                 r = cli.call("login.init", {}, retries=1, timeout=timeout)
             except Exception as e:  # noqa: BLE001
+                _quiet(e, "拉背包 login.init")
                 return False, {"error": "拉背包失败: %s" % str(e)[:120]}
+            print("[bag] login.init 成功 %.1fs" % (time.time() - t0), flush=True)
         p = r.get("__params__") or {}
         items = p.get("items")
         if not isinstance(items, list):
@@ -3611,20 +3614,21 @@ class Engine(object):
         return True, {"total": len(items), "shield": n_shield, "at": now}
 
     def _bag_view(self):
-        """背包快照的分类视图(给前端背包卡片)。
+        """背包快照视图(给前端背包抽屉): **全量道具列表**。
 
-        按账号隔离, 数据来自 login.init 快照(内存/落盘)。只挑控制台用得上的
-        两类道具展示: 保护罩 + 体力药水。其余道具只计入 total(背包很大,
-        全列出来对自动化没意义)。
+        数据来自 login.init 快照(内存/落盘), 按账号隔离。每件带:
+          itemId / name(中文表, 缺就"道具 <id>") / count / cat(分类)
+        分类: shield=保护罩, stamina=体力药水, 其余按数量归 other。
+        另外保留 shields/potions 两个子列表, 开罩下拉和喝药逻辑直接复用。
         """
         snap = self.bag_snapshot or {}
         items = snap.get("items") or []
         at = int(snap.get("at") or 0)
         if not items:
-            return {"at": at, "total": 0, "shields": [], "potions": [],
+            return {"at": at, "total": 0, "items": [], "shields": [], "potions": [],
                     "loaded": False, "refreshing": bool(self._bag_refreshing)}
         specs = self._shield_specs()
-        shields, potions = [], []
+        bag_items, shields, potions = [], [], []
         for it in items:
             if not isinstance(it, dict):
                 continue
@@ -3635,21 +3639,32 @@ class Engine(object):
                 cnt = 0
             if cnt <= 0:
                 continue
+            name = self._tr_item(iid)
             if iid in specs:
                 sp = specs.get(iid) or {}
+                cat = "shield"
+                name = sp.get("name") or name or ("道具 " + iid)
                 shields.append({
-                    "itemId": iid, "count": cnt,
-                    "name": sp.get("name") or self._tr_item(iid) or ("道具 " + iid),
+                    "itemId": iid, "count": cnt, "name": name,
                     "duration": sp.get("duration")})
             elif iid in cok_stamina.STAMINA_ITEMS:
+                cat = "stamina"
+                name = name or ("体力药水 " + iid)
                 potions.append({
-                    "itemId": iid, "count": cnt,
-                    "name": self._tr_item(iid) or ("体力药水 " + iid),
+                    "itemId": iid, "count": cnt, "name": name,
                     "gain": cok_stamina.STAMINA_ITEMS[iid]})
+            else:
+                cat = "other"
+                name = name or ("道具 " + iid)
+            bag_items.append({
+                "itemId": iid, "name": name, "count": cnt, "cat": cat})
+        # 保护罩/药水排前面, 其余按数量降序
+        order = {"shield": 0, "stamina": 1, "other": 2}
+        bag_items.sort(key=lambda x: (order.get(x["cat"], 9), -x["count"]))
         shields.sort(key=lambda x: x["count"], reverse=True)
         potions.sort(key=lambda x: -x.get("gain", 0))
-        return {"at": at, "total": len(items), "shields": shields,
-                "potions": potions, "loaded": True,
+        return {"at": at, "total": len(bag_items), "items": bag_items,
+                "shields": shields, "potions": potions, "loaded": True,
                 "refreshing": bool(self._bag_refreshing)}
 
     def _load_bag_from_disk(self):

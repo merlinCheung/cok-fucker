@@ -44,6 +44,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/><circle cx="18" cy="18" r="2.4"/></svg>
         <span>功能</span><span class="cnt" id="tabOpsCnt" style="display:none"></span>
       </button>
+      <button class="navItem" data-tab="bag" id="tabBag">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8h12l2 13H4L6 8z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/></svg>
+        <span>背包</span><span class="cnt" id="tabBagCnt" style="display:none"></span>
+      </button>
     </nav>
 
     <div class="navGroup">快捷跳转</div>
@@ -400,16 +404,6 @@
       <div class="warnbox" id="huntWarn" style="display:none"></div>
       <div class="res" id="resHunt">尚未操作</div>
     </div>
-    <div class="card" id="cardBag">
-      <div class="hd"><div class="hd-t"><h2>背包</h2><span class="sub">login.init 实时快照 · 开罩/喝药共享</span></div><div class="hdTools"><span class="sumline" id="sumBag"></span><button class="fold" data-fold="cardBag" title="折叠/展开">－</button></div></div>
-      <div class="row">
-        <button class="primary" id="btnBagRefresh" style="flex:0 0 auto">刷新背包</button>
-        <span class="mini" id="bagCardHint">背包加载中…</span>
-      </div>
-      <div id="bagShields" class="hint"></div>
-      <div id="bagPotions" class="hint"></div>
-      <div class="res" id="resBag">尚未操作</div>
-    </div>
     <div class="card" id="cardShield">
       <div class="hd"><div class="hd-t"><h2>保护罩</h2><span class="sub">战争守护 / 背包道具</span></div><div class="hdTools"><span class="sumline" id="sumShield"></span><button class="fold" data-fold="cardShield" title="折叠/展开">－</button></div></div>
       <div class="row">
@@ -504,6 +498,24 @@
     </div>
 
   </div><!-- /paneOps -->
+
+  <!-- ===================== 背包(独立 Tab) ===================== -->
+  <div class="tabpane" id="paneBag" style="display:none">
+    <div class="card span2" id="cardBagFull">
+      <div class="hd"><div class="hd-t"><h2>背包物品</h2><span class="sub">login.init 实时快照 · 按账号隔离 · 开罩/喝药共享</span></div><div class="hdTools"><span class="sumline" id="sumBag"></span><button id="btnBagRefresh" style="flex:0 0 auto">刷新背包</button><span class="mini" id="bagCardHint">背包加载中…</span></div></div>
+      <div class="row">
+        <span class="mini">筛选</span>
+        <span class="chip on" data-bagcat="all">全部</span>
+        <span class="chip" data-bagcat="shield">保护罩</span>
+        <span class="chip" data-bagcat="stamina">体力药水</span>
+        <span class="chip" data-bagcat="other">其他</span>
+        <span class="sp"></span>
+        <span class="mini" id="bagCount"></span>
+      </div>
+      <div id="bagList"><div class="empty">正在读取背包…</div></div>
+      <div class="res" id="resBag">尚未操作</div>
+    </div>
+  </div><!-- /paneBag -->
   </main>
 </div><!-- /shell -->
 
