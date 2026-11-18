@@ -3569,6 +3569,7 @@ class Engine(object):
         info: {"total": 背包条目数, "shield": N 种保护罩道具, "at": ts}
         """
         t0 = time.time()
+        print("[bag] 拉取开始(持 op_lock 前)", flush=True)
         with self.op_lock:
             cli = self.daemon.client
             if cli is None:
@@ -3577,6 +3578,8 @@ class Engine(object):
                 r = cli.call("login.init", {}, retries=1, timeout=timeout)
             except Exception as e:  # noqa: BLE001
                 _quiet(e, "拉背包 login.init")
+                print("[bag] login.init 失败 %.1fs: %s"
+                      % (time.time() - t0, str(e)[:100]), flush=True)
                 return False, {"error": "拉背包失败: %s" % str(e)[:120]}
             print("[bag] login.init 成功 %.1fs" % (time.time() - t0), flush=True)
         p = r.get("__params__") or {}
@@ -5068,10 +5071,14 @@ class Engine(object):
                                 self.daemon.client = None
                                 with self.lock:
                                     self.connected = False
-                except cok_client.AccountBusy:
+                except cok_client.AccountBusy as e:
                     self.daemon.emit("bag_refreshed",
-                                     {"ok": False, "error": "拉背包期间账号被占用"})
+                                     {"ok": False, "error": str(e)[:120]})
                 except Exception as e:  # noqa: BLE001
+                    # ⚠️ 任何失败都必须留下痕迹: 之前这里 emit 完就完了,
+                    # 线程静默死掉 -> 页面永远"拉取中…", 日志里连一条都没有
+                    # (2026-11-18 服务器实测: 40 分钟 0 条 bag 日志)。
+                    _quiet(e, "拉背包线程")
                     self.daemon.emit("bag_refreshed",
                                      {"ok": False, "error": str(e)[:120]})
                 finally:
