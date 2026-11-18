@@ -892,6 +892,12 @@ class CokClient(object):
         帧长度**直接发一条裸 zlib 流 —— 这时帧头的 3 个字节其实就是 zlib 流的
         头两个字节, 长度字段是假的(读出来只有 39936, 实际 13 万)。
         所以这里不能用长度, 只能解到 zlib 流自然结束。
+
+        ⚠️ 2026-11-18 切号后 0x40 根因: 首条业务请求被服务端丢弃时, 服务端
+        其实回了一个**错误帧**(不是静默无响应) —— 旧代码按"压缩帧"解它,
+        zlib.error 后把 rbuf 清空, 迟到的 login.init 大流到来时帧头已经错位,
+        解析出 `unknown type 0x40 at 0`。修复: zlib 解不动的短帧直接丢弃
+        继续读下一个帧头(与心跳帧同策略), 让迟到的正确响应自己落位。
         """
         d = zlib.decompressobj()
         out = []
@@ -901,6 +907,8 @@ class CokClient(object):
             try:
                 out.append(d.decompress(data))
             except zlib.error:
+                # 不是我们的流(短错误帧 / 心跳): 丢弃已读字节, 下一轮
+                # 从 socket 重新对齐帧头。
                 break
             if d.eof:
                 # 多读出来的字节要退回缓冲, 否则后面的帧全错位
@@ -922,7 +930,12 @@ class CokClient(object):
             # 长度字段无效 —— 必须解到流自然结束, 否则后面所有帧都错位。
             if flags & 0x20 and self._is_zlib_head(head[:2]):
                 payload = self._read_zlib_stream(head)
-                obj = read_value(Reader(payload))
+                try:
+                    obj = read_value(Reader(payload))
+                except ValueError:
+                    # 流 ended 但内容不是完整 SFS 值(半帧/错位残留):
+                    # 当作噪声丢弃, 从下一个帧头重新对齐。
+                    continue
                 return flags, obj, obj
             payload = self._recv_exact(length)
             if flags & 0x20:
@@ -935,8 +948,17 @@ class CokClient(object):
                     if length <= 16:
                         continue
                     raise
+            try:
+                obj = read_value(Reader(payload))
+            except ValueError:
+                # SFS 解析失败(unknown type / 越界): 帧错位或截断。
+                # 旧行为是把 ValueError 抛给调用方 —— 调用方重试时 rbuf 里
+                # 还压着错位字节, 于是每次都失败(2026-11-18 切号后
+                # `unknown type 0x40 at 0` 连环失败就是这个)。
+                # 现在: 丢帧 + drain 重新对齐, 让调用方重试能拿到正确响应。
+                self.drain()
+                raise CokError("响应帧解析失败(unknown/truncated), 已重置缓冲重试")
             break
-        obj = read_value(Reader(payload))
         # 注意: 不要用 flatten() —— 响应里 "p.c" 既是命令名又是顶层数字 c,
         # flatten 会因键冲突覆盖, 导致按命令名匹配响应失效。用原始嵌套结构。
         return flags, obj, obj
@@ -1141,6 +1163,10 @@ class CokClient(object):
                         raise
                     last = e
                     if attempt < retries:
+                        # 帧错位/截断类失败: 旧响应可能还压在 socket 里,
+                        # 重发前先 drain 干净, 否则重试读到的还是错位字节。
+                        if "解析失败" in str(e) or "unknown type" in str(e):
+                            self.drain()
                         log("[!] %s 失败(%s),重试一次" % (cmd, e))
                         continue
                     raise
