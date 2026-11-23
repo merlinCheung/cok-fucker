@@ -1,0 +1,29 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+
+send "cd /root/cok-deploy\r"
+expect -re "root@.*# "
+send "systemctl status cok-console --no-pager -l | head -30\r"
+expect -re "root@.*# "
+send "echo ===JOURNAL===\r"
+expect -re "root@.*# "
+send "journalctl -u cok-console --no-pager -n 50\r"
+expect -re "root@.*# "
+send "echo ===MANUAL-RUN===\r"
+expect -re "root@.*# "
+send "timeout 15 python3 -m cok console --host 127.0.0.1 --port 8770 2>&1 | head -40\r"
+expect -re "root@.*# "
+send "exit\r"
+expect eof

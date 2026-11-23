@@ -165,7 +165,8 @@ def run_scan(args, stop_event=None, install_signals=True,
         "step": args.step,
         "server_id": args.server,
         "radius": args.radius or 0,
-    })
+        "account_key": str(ak or args.account_key or ""),
+    }, uid=(ak or None))
 
     def _finish_history(status):
         """把这次扫描的结果写进历史(正常结束/被中断都走这里)。"""
@@ -188,7 +189,8 @@ def run_scan(args, stop_event=None, install_signals=True,
             "mismatched_responses": int(m.get("mismatched_responses") or 0),
             "dropped_out_of_range": int(m.get("dropped_out_of_range") or 0),
             "self_point": m.get("self_point") or {},
-        })
+            "account_key": str(ak or args.account_key or ""),
+        }, uid=(ak or None))
         # 历史也进库（页面读历史时可以跨进程查到；文件仍是快照）
         try:
             import cok_store as _st

@@ -1,0 +1,17 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host "df -h /root && echo '---KEY FILES---' && ls -la /root/cok-deploy/cok/core/cok_mall.py /root/cok-deploy/cok/core/cok_engine.py /root/cok-deploy/cok/resources/cok_webui.html /root/cok-deploy/cok/resources/cok_webui.js && echo '---SERVICE---' && systemctl is-active cok-console"
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "KEY FILES" { puts "关键文件检查中..."; exp_continue }
+    "SERVICE" { puts "服务状态检查中..."; exp_continue }
+    "active" { puts "服务运行正常"; exp_continue }
+    timeout { puts "超时"; exit 1 }
+    eof { puts "SSH 结束"; exit 0 }
+}
+expect eof

@@ -1,0 +1,13 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762$$"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host "ls -la /www/wwwroot/default/ 2>/dev/null; echo ===DEFAULT-ROOT===; cat /www/server/panel/data/default.pl 2>/dev/null; echo ===DEFAULT-PORT===; ls /www/server/panel/vhost/nginx/ 2>/dev/null; echo ===VHOST===; cat /www/server/panel/vhost/nginx/default.conf 2>/dev/null; echo ===VHOST-CONF===; ls /www/server/nginx/conf/ 2>/dev/null; echo ===NGINX-CONF-DIR===; cat /www/server/nginx/conf/nginx.conf 2>/dev/null | head -60; echo ===NGINX-CONF==="
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    eof { }
+}
+expect eof

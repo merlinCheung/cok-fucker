@@ -1,0 +1,35 @@
+# 只有使用 cok.xhaier.cn 访问 80 端口时，才转发到 cok 控制台
+
+# 兜底：80 端口上 Host 不匹配任何已知域名的请求直接拒绝（避免 IP 直访误转发）
+server {
+    listen 80 default_server;
+    server_name _;
+    return 444;
+}
+
+# cok 控制台：仅 cok.xhaier.cn 转发到 127.0.0.1:8770
+server {
+    listen 80;
+    server_name cok.xhaier.cn;
+    index index.html index.htm index.php;
+    # 站点根目录（不实际使用，所有请求都代理到 cok 控制台）
+    root /www/wwwroot/cok;
+
+    # 代理到 cok-console (127.0.0.1:8770)
+    location / {
+        proxy_pass http://127.0.0.1:8770;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        proxy_connect_timeout 300s;
+    }
+
+    access_log /www/wwwlogs/cok.access.log;
+    error_log /www/wwwlogs/cok.error.log;
+}

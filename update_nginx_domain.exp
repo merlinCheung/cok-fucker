@@ -1,0 +1,63 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+set local_dir "/Users/a1234/workspace/me/cok"
+set remote_dir "/tmp/cok-deploy-upload"
+
+# 上传更新后的 nginx 配置（域名绑定 + 兜底拒绝 IP 直访）
+spawn scp -P $port -o StrictHostKeyChecking=no -r $local_dir/cok_nginx_conf $user@$host:$remote_dir/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { puts "SCP 完成"; exp_continue }
+    eof { puts "SCP 结束" }
+}
+
+# 上传验证脚本
+spawn scp -P $port -o StrictHostKeyChecking=no -r $local_dir/verify_nginx_domain.sh $user@$host:$remote_dir/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { puts "SCP 验证脚本完成"; exp_continue }
+    eof { puts "SCP 验证脚本结束" }
+}
+
+# ssh 进服务器应用配置并验证
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+
+# 写入 vhost 目录
+send "cp $remote_dir/cok_nginx_conf /www/server/panel/vhost/nginx/cok.conf\r"
+expect -re "root@.*# "
+send "echo 'nginx 配置已更新（仅 cok.xhaier.cn 转发 + 兜底拒绝）'\r"
+expect -re "root@.*# "
+
+# 显示配置确认
+send "cat /www/server/panel/vhost/nginx/cok.conf\r"
+expect -re "root@.*# "
+
+# nginx 语法检查
+send "/www/server/nginx/sbin/nginx -t\r"
+expect -re "root@.*# "
+
+# 重载 nginx
+send "/www/server/nginx/sbin/nginx -s reload\r"
+expect -re "root@.*# "
+send "echo 'nginx 已重载'\r"
+expect -re "root@.*# "
+
+# 运行域名验证脚本
+send "bash $remote_dir/verify_nginx_domain.sh\r"
+expect -re "root@.*# "
+
+send "echo '域名绑定验证完成'\r"
+expect -re "root@.*# "
+send "exit\r"
+expect eof

@@ -197,7 +197,11 @@ def load_history(path=None, uid=None):
 
 
 def record_scan(entry, path=None, uid=None):
-    """写一条扫描历史。同 id 的记录**更新**而不是追加(一次扫描会多次写)。"""
+    """写一条扫描历史。同 id 的记录**更新**而不是追加(一次扫描会多次写)。
+
+    entry 里应带 account_key —— 它会和运行态一起落库; 否则 `account_state_set`
+    拿到空 key 直接跳过, 线上就会看到"扫了但历史为空"。
+    """
     p = path or history_path(uid)
     doc = load_history(p)
     runs = doc["runs"]
@@ -214,7 +218,10 @@ def record_scan(entry, path=None, uid=None):
     # 历史也进库（跨进程可查：管理页要列"这个号最近扫了什么"）
     try:
         import cok_store as _st
-        _st.account_state_set(str(entry.get("account_key") or ""),
+        # ⚠️ 不再从 entry.account_key 取, 而是从 `uid`(已解析的纯 gameUid)取 ——
+        #    子进程里 args.account_key 常是锁 key(`owner/gameUid`)或空, 直接用会让
+        #    account_state 的 key 落错, 前端读 `key=<gameUid>` 就永远是空。
+        _st.account_state_set(str(uid or entry.get("account_key") or ""),
                               scan_history=doc.get("runs") or [])
     except Exception as e:
         # 历史入库失败: 文件那份已经写成功了, 页面读库会少这一条 —— 要能查

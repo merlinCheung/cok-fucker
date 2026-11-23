@@ -351,6 +351,41 @@ def _resource_bytes(name):
     return data
 
 
+def _asset_version(name):
+    """静态资源的版本号(取文件 mtime 的整数秒)。文件一变, 版本号就变。"""
+    try:
+        return str(int(os.path.getmtime(_res(name))))
+    except OSError:
+        return "0"
+
+
+def _webui_asset_version_stamp(html):
+    """把 HTML 里对 webui.js / webui.css 的引用改成带版本号的 URL。
+
+    现象(2026-11-23): 改完前端部署后, 浏览器/WebView 顽固用旧缓存 —— 旧版若是
+    坏的, 整份脚本解析失败, 所有函数没定义, 点任何按钮都报 "xxx is not defined"。
+    `Cache-Control: no-store` 不少客户端不理, 所以这里用**内容版本号**强制刷新:
+    `/webui.js` -> `/webui.js?v=<mtime>`。文件一变 URL 就变, 缓存被迫重取。
+    do_GET 入口已剥掉 query(path.split("?")[0]), 白名单匹配不受影响。
+    """
+    if isinstance(html, bytes):
+        try:
+            text = html.decode("utf-8")
+        except UnicodeDecodeError:
+            return html
+    else:
+        text = str(html)
+    repl = (
+        ('href="/webui.css"', 'href="/webui.css?v=%s"' % _asset_version("cok_webui.css")),
+        ("href='/webui.css'", "href='/webui.css?v=%s'" % _asset_version("cok_webui.css")),
+        ('src="/webui.js"', 'src="/webui.js?v=%s"' % _asset_version("cok_webui.js")),
+        ("src='/webui.js'", "src='/webui.js?v=%s'" % _asset_version("cok_webui.js")),
+    )
+    for old, new in repl:
+        text = text.replace(old, new)
+    return text.encode("utf-8")
+
+
 def _scan_child_nice():
     """子进程里降 CPU 优先级(在 fork 之后、exec 之前跑)。
 
@@ -415,6 +450,7 @@ __all_shared__ = [
     '_RES_MTIME',
     '_STATE_CACHE',
     '_STATE_TTL',
+    '_asset_version',
     '_is_dock_disabled',
     '_login_required_page',
     '_os',
@@ -423,6 +459,7 @@ __all_shared__ = [
     '_res',
     '_resource',
     '_resource_bytes',
+    '_webui_asset_version_stamp',
     '_scan_child_nice',
     '_store',
     '_sys',

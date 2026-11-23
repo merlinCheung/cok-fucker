@@ -1,0 +1,16 @@
+[Unit]
+Description=COK Console Web Service (Platform Mode)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/cok-deploy
+ExecStart=/usr/bin/python3 -m cok console --platform --admin boss --admin-password Zym22692762$$ --host 127.0.0.1 --port 8770
+Restart=always
+RestartSec=5
+User=root
+Environment=COK_DATA_ROOT=/root/cok-deploy/cok/data
+Environment=COK_RESOURCES_DIR=/root/cok-deploy/cok/resources
+
+[Install]
+WantedBy=multi-user.target

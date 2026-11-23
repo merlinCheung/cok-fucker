@@ -468,6 +468,29 @@ def derive_session_key(id_str):
 SECURITY_CODE_SALT = "e01684719c1bec876c10bb124a6d65aa"
 CC_SALT = "d6b63d01d640fb78c979912ec839a0de"
 
+#: **登录用 appVersion 的下限**(2026-11-19 实测)。
+#:
+#: 游戏服升到 12.10.0 之后, 客户端 appVersion 偏低时服务端**仍然接受登录**,
+#: 但会把会话**降级**: 所有业务命令(build.info / overview_new.data / ...)
+#: 一律**静默丢弃**(回 0 字节), 只有 cmd.ping 这种纯明文心跳还有响应。
+#: 实测: 12.06.0 → 登录成功但业务全无响应; 12.08.0 → 登录被拒 E100103;
+#: 12.10.0 → 一切正常。
+#:
+#: 放在协议层是因为**两处都要用**: cok_client 构造账号时抬版本, cok_accounts
+#: 采集公共字段时也得抬(否则旧值会被写回缓存, 下次又用回老版本)。
+MIN_APP_VERSION = "12.10.0"
+
+
+def ver_tuple(v):
+    """把 "12.06.0" 解析成 (12, 6, 0) 用于版本比较; 解析不了返回 ()。"""
+    out = []
+    for part in str(v or "").split("."):
+        try:
+            out.append(int(part))
+        except ValueError:
+            return ()
+    return tuple(out)
+
 
 def _md5_hex(s):
     import hashlib as _h

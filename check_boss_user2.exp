@@ -1,0 +1,29 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "连接超时"; exit 1 }
+    eof { puts "连接失败"; exit 1 }
+}
+expect "*# "
+
+# 查询 users 表结构
+send "sqlite3 /root/cok-deploy/cok/data/platform.db \".schema users\"\r"
+expect "*# "
+
+# 查询所有用户（去掉不存在的列）
+send "sqlite3 /root/cok-deploy/cok/data/platform.db \"SELECT * FROM users;\"\r"
+expect "*# "
+
+# 测试 boss 登录 API
+send "curl -s -X POST http://127.0.0.1:8770/api/login -H 'Content-Type: application/json' -d '{\"username\":\"boss\",\"password\":\"Zym22692762$$\"}'\r"
+expect "*# "
+
+send "exit\r"
+expect eof

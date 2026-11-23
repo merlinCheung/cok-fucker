@@ -1,0 +1,88 @@
+#!/usr/bin/expect -f
+# 重新部署 cok-console 服务
+# 流程: 备份远端数据 → 上传本地 cok/ → 上传 systemd 文件 → reload + restart → 验证
+set timeout 300
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+set local_dir "/Users/a1234/workspace/me/cok"
+set remote_dir "/tmp/cok-deploy-upload"
+set deploy_dir "/root/cok-deploy"
+set bak_dir "/root/cok-deploy/_bak_manual_[exec date +%Y%m%d_%H%M%S]"
+
+# ---- 1. 上传 cok 包 + systemd 文件 ----
+puts ">>> 上传 cok/ 和 systemd 文件..."
+spawn scp -P $port -o StrictHostKeyChecking=no -r \
+    $local_dir/cok \
+    $local_dir/cok-console.service \
+    $user@$host:$remote_dir/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    eof { }
+}
+
+# ---- 2. ssh 进服务器操作 ----
+puts ">>> SSH 登录..."
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+
+# 2.1 备份数据
+puts ">>> 备份远端账号库 + 平台库..."
+send "mkdir -p $bak_dir; cp -r $deploy_dir/cok/data $bak_dir/ 2>/dev/null && echo '数据已备份: $bak_dir' || echo '首次部署,无数据可备份'\r"
+expect -re "root@.*# "
+
+# 2.2 上传 systemd 文件
+puts ">>> 安装 systemd 单元..."
+send "cp $remote_dir/cok-console.service /etc/systemd/system/cok-console.service\r"
+expect -re "root@.*# "
+
+# 2.3 用 rsync 同步 cok/ 代码(保留 data/)
+puts ">>> 同步 cok/ 代码(保留 data/)..."
+send "rsync -a --delete $remote_dir/cok/ $deploy_dir/cok/ --exclude 'data/' --exclude '__pycache__/' --exclude '*.pyc' 2>&1 | tail -3; echo 'rsync 完成'\r"
+expect -re "root@.*# "
+
+# 2.4 语法检查
+puts ">>> 语法检查..."
+send "python3 -c \"import ast; [ast.parse(open('$deploy_dir/cok/'+f).read()) for f in ['__main__.py','core/cok_pull_device.py','core/cok_web.py']]; print('语法 OK')\"\r"
+expect -re "root@.*# "
+
+# 2.5 显示服务文件
+puts ">>> 服务文件内容:"
+send "cat /etc/systemd/system/cok-console.service\r"
+expect -re "root@.*# "
+
+# 2.6 重启
+puts ">>> 重启服务..."
+send "systemctl daemon-reload\r"
+expect -re "root@.*# "
+send "systemctl enable cok-console >/dev/null 2>&1\r"
+expect -re "root@.*# "
+send "systemctl restart cok-console\r"
+expect -re "root@.*# "
+send "sleep 5\r"
+expect -re "root@.*# "
+
+# 2.7 查状态
+puts ">>> 服务状态:"
+send "systemctl status cok-console --no-pager 2>&1 | head -15\r"
+expect -re "root@.*# "
+
+puts ">>> HTTP 状态:"
+send "curl -s -o /dev/null -w 'HTTP=%{http_code}\\n' http://127.0.0.1:8770/\r"
+expect -re "root@.*# "
+
+puts ">>> 进程 cmdline:"
+send "ps -ef | grep 'cok console' | grep -v grep | head -2\r"
+expect -re "root@.*# "
+
+send "exit\r"
+expect eof
+
+puts "\n===DEPLOY_DONE==="

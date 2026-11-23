@@ -1,0 +1,25 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+
+# 创建 boss 管理员用户（使用 cok_users 进行密码哈希，与平台层一致）
+send "python3 - <<'PYEOF'\nimport sys\nsys.path.insert(0, '/root/cok-deploy')\nsys.path.insert(0, '/root/cok-deploy/core')\nimport cok_platform\nimport cok_users\ncok_platform.init()\nusername = 'boss'\npwd = 'Zym22692762\$\$'\nif cok_platform.user_get(username):\n    print('boss 已存在，跳过')\nelse:\n    pwd_hash, salt = cok_users.hash_password(pwd)\n    uid = 'u-' + __import__('secrets').token_hex(8)\n    ok = cok_platform.user_add(username, uid, pwd_hash, salt, role='admin')\n    print('boss 创建结果:', ok, 'uid:', uid)\n    if ok:\n        try:\n            cok_platform.conn().execute(\"UPDATE users SET must_change_pwd=1 WHERE username=?\", (username,))\n            cok_platform.conn().commit()\n            print('已标记 must_change_pwd=1')\n        except Exception as e:\n            print('标记 must_change_pwd 失败:', e)\nPYEOF\r"
+expect -re "root@.*# "
+
+# 验证用户列表
+send "python3 -c \"import sqlite3; conn=sqlite3.connect('/root/cok-deploy/cok/data/platform.db'); cur=conn.execute('select username, role, must_change_pwd from users'); [print(r) for r in cur.fetchall()]\"\r"
+expect -re "root@.*# "
+
+send "exit\r"
+expect eof

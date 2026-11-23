@@ -13,7 +13,7 @@ GRADLEW := $(ANDROID)/gradlew
 GRADLE_CMD = $(if $(wildcard $(GRADLEW)),cd $(ANDROID) && ./gradlew --offline,\
                                     cd $(ANDROID) && ~/.gradle/wrapper/dists/gradle-9.6.1-bin/gradle-9.6.1/bin/gradle --offline)
 
-.PHONY: help build-apk install-app run test list
+.PHONY: help build-apk install-app run test list pull
 
 help:
 	@echo "COK 项目一键入口"
@@ -21,6 +21,7 @@ help:
 	@echo "  make build-apk   编译安卓 APK（debug）"
 	@echo "  make install-app 把 APK 装到手机（需已连一台设备）"
 	@echo "  make run         启动桌面端网页控制台（127.0.0.1:8770）"
+	@echo "  make pull        从真机一键抓取 COK 渠道账号并入库"
 	@echo "  make test        跑全部离线回归测试（不联网）"
 	@echo "  make list        列出所有可用子命令"
 	@echo ""
@@ -37,6 +38,10 @@ install-app:
 run:
 	@echo ">>> 启动桌面端控制台 (Ctrl-C 停止)..."
 	cd $(ROOT) && $(PYTHON) -m cok console
+
+pull:
+	@echo ">>> 从真机抓取 COK 渠道账号..."
+	cd $(ROOT) && $(PYTHON) -m cok pull-device
 
 test:
 	@echo ">>> 跑离线回归测试..."

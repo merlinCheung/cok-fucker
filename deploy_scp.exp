@@ -1,0 +1,17 @@
+#!/usr/bin/expect -f
+set timeout 120
+set host "merlin.xhaier.cn"
+set port 10022
+set user "merlin"
+set pass "080809"
+
+set local_dir "/Users/a1234/workspace/me/cok"
+set remote_dir "/tmp/cok-deploy-upload"
+
+spawn scp -P $port -o StrictHostKeyChecking=no -r $local_dir/cok/core/cok_engine.py $local_dir/cok/core/cok_scoremall.py $local_dir/cok/resources/cok_webui.html $local_dir/cok/resources/cok_webui.js $user@$host:$remote_dir/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { puts "SCP 完成"; exp_continue }
+    eof { puts "SCP 结束" }
+}
+expect eof

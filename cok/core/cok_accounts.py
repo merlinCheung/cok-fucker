@@ -144,9 +144,13 @@ def list_accounts(owner=None):
     for fn in names:
         if not fn.endswith(".json") or fn.startswith("."):
             continue
-        # `<uid>.items.json` 是背包缓存, 不是账号 —— 早期版本把它当账号
-        # 列进了账号下拉框, 用户能看到一堆 "xxx.items" 垃圾条目。
-        if fn.endswith(".items.json"):
+        # `<uid>.items.json` 是背包/道具缓存, `<uid>.bag.json` 是背包快照,
+        # `users.json` 是用户索引 —— **都不是账号**(2026-11-21 服务器实测:
+        # 以前只挡了 .items.json, 于是「账号」下拉框里出现
+        # "136063574002223.bag"、"users" 这种垃圾条目)。
+        if fn.endswith(".items.json") or fn.endswith(".bag.json"):
+            continue
+        if fn == "users.json":
             continue
         try:
             with open(os.path.join(ACCOUNTS_DIR, fn), encoding="utf-8") as fh:
@@ -186,7 +190,15 @@ def stored_accounts():
     for fn in names:
         if not fn.endswith(".json") or fn.startswith("."):
             continue
-        if fn.endswith(".items.json"):  # 背包缓存, 不是账号
+        # ⚠️ 这些是**缓存文件**, 不是账号(2026-11-21 服务器实测):
+        #   *.items.json = 药水/道具实例缓存
+        #   *.bag.json   = 背包快照缓存
+        #   users.json   = 用户索引
+        # 以前只挡了 .items.json, 于是 `<uid>.bag` 和 `users` 会被当成账号
+        # 列进「账号」下拉框和 /api/admin/accounts(显示成 orphan)。
+        if fn.endswith(".items.json") or fn.endswith(".bag.json"):
+            continue
+        if fn == "users.json":
             continue
         acc = get_account(fn[:-5])
         if isinstance(acc, dict) and acc:
@@ -323,6 +335,20 @@ def public_fields():
     # ③ APK 内置种子: 别人直接装 APK 时, 设备上只有这一份真值可用
     for k, v in apk_seed_fields().items():
         out.setdefault(k, v)
+    # ④ appVersion 下限: 账号库/缓存里存的旧版本号(渠道包没升级)必须抬起来 ——
+    #    服务端升版后老版本客户端会被"降级": 登录成功但业务命令全被丢弃。
+    #    在这里抬, 免得旧值被写回缓存、下一轮又用回老版本。
+    try:
+        from cok_sfs import MIN_APP_VERSION, ver_tuple
+        cur = str(out.get("appVersion") or "")
+        if ver_tuple(cur) < ver_tuple(MIN_APP_VERSION):
+            out["appVersion"] = MIN_APP_VERSION
+            cache = _load_public_cache()
+            if cache.get("appVersion") != MIN_APP_VERSION:
+                cache["appVersion"] = MIN_APP_VERSION
+                _save_public_cache(cache)
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 

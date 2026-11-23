@@ -1,0 +1,41 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "merlin.xhaier.cn"
+set port 10022
+set user "merlin"
+set pass "080809"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "连接超时"; exit 1 }
+    eof { puts "连接失败"; exit 1 }
+}
+expect "*$ "
+
+send "cd ~/cok-deploy\r"
+expect "*$ "
+
+send "date +%Y%m%d_%H%M%S\r"
+expect "*$ "
+
+send "mkdir -p _bak_test && cp -r cok _bak_test/ && echo BACKUP_DONE\r"
+expect "*$ "
+
+send "cp /tmp/cok-deploy-upload/cok_engine.py cok/core/cok_engine.py\r"
+expect "*$ "
+
+send "cp /tmp/cok-deploy-upload/cok_scoremall.py cok/core/cok_scoremall.py\r"
+expect "*$ "
+
+send "cp /tmp/cok-deploy-upload/cok_webui.html cok/resources/cok_webui.html\r"
+expect "*$ "
+
+send "cp /tmp/cok-deploy-upload/cok_webui.js cok/resources/cok_webui.js\r"
+expect "*$ "
+
+send "python3 -c \"import ast; ast.parse(open('cok/core/cok_engine.py').read()); ast.parse(open('cok/core/cok_scoremall.py').read()); print('SYNTAX_OK')\"\r"
+expect "*$ "
+
+send "exit\r"
+expect eof

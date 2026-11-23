@@ -1,0 +1,29 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "连接超时"; exit 1 }
+    eof { puts "连接失败"; exit 1 }
+}
+expect "*# "
+
+# 检查 token
+send "cat /root/cok-deploy/cok/data/.cok-web-token\r"
+expect "*# "
+
+# 检查 platform.db 中 boss 用户
+send "sqlite3 /root/cok-deploy/cok/data/platform.db \"SELECT uid, username, role, must_change_pwd, is_disabled FROM users WHERE username='boss';\"\r"
+expect "*# "
+
+# 检查所有用户
+send "sqlite3 /root/cok-deploy/cok/data/platform.db \"SELECT uid, username, role, must_change_pwd, is_disabled FROM users;\"\r"
+expect "*# "
+
+send "exit\r"
+expect eof

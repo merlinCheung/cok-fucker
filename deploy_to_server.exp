@@ -1,0 +1,46 @@
+#!/usr/bin/expect -f
+set timeout 120
+set host "merlin.xhaier.cn"
+set port 10022
+set user "merlin"
+set pass "080809"
+
+set deploy_dir "~/cok-deploy"
+set bak_dir "$deploy_dir/_bak_manual_[exec date +%Y%m%d_%H%M%S]"
+set upload_dir "/tmp/cok-deploy-upload"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect "password:" { send "$pass\r" }
+
+# 进入部署目录
+expect "*$" { send "cd $deploy_dir\r" }
+expect "*$" { send "pwd\r" }
+
+# 备份
+expect "*$" { send "mkdir -p $bak_dir\r" }
+expect "*$" { send "cp -r cok $bak_dir/\r" }
+expect "*$" { send "echo '备份完成: $bak_dir'\r" }
+
+# 复制新文件到部署目录
+expect "*$" { send "cp $upload_dir/cok_engine.py cok/core/cok_engine.py\r" }
+expect "*$" { send "cp $upload_dir/cok_scoremall.py cok/core/cok_scoremall.py\r" }
+expect "*$" { send "cp $upload_dir/cok_webui.html cok/resources/cok_webui.html\r" }
+expect "*$" { send "cp $upload_dir/cok_webui.js cok/resources/cok_webui.js\r" }
+expect "*$" { send "echo '文件复制完成'\r" }
+
+# 验证语法
+expect "*$" { send "python3 -c \"import ast; ast.parse(open('cok/core/cok_engine.py').read()); ast.parse(open('cok/core/cok_scoremall.py').read()); print('语法 OK')\"\r" }
+
+# 重启服务
+expect "*$" { send "sudo systemctl restart cok-console\r" }
+expect "password:" { send "$pass\r" }
+expect "*$" { send "echo '重启命令已执行'\r" }
+
+# 检查状态
+expect "*$" { send "sleep 3\r" }
+expect "*$" { send "sudo systemctl status cok-console --no-pager -l | head -20\r" }
+expect "password:" { send "$pass\r" }
+expect "*$" { send "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8770/\r" }
+expect "*$" { send "echo ' <- HTTP 状态码'\r" }
+
+expect eof

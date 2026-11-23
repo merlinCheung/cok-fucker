@@ -55,7 +55,7 @@ from cok_sfs import (  # noqa: E402
     encode_object, flatten, xor_buf, read_value, Reader,
     derive_session_key, derive_login_fields, sign_code_from_cert, parse_best,
     TypedInt, SFS_BYTE, SFS_SHORT, SFS_INT, SFS_LONG,
-    restore_typed_fields,
+    restore_typed_fields, MIN_APP_VERSION, ver_tuple,
 )
 
 DEFAULT_HOST = "42.192.152.154"   # 游戏服(2026-10-23 由设备侧 getpeername 确认)
@@ -70,6 +70,32 @@ REAL_BIN_FRAME = (
     "800036120003000170120003000362696e01010002636c080007416e64726f6964"
     "0003617069080005312e382e300001610300000001630200"
 )
+
+#: **登录用的 appVersion 下限**(2026-11-19 实测, 血泪教训)。
+#:
+#: 游戏服已经升到 12.10.0(登录响应里的 ``p.p.serverVersion`` = 12.10.0, 资源
+#: 清单也全换了版本)。客户端 appVersion 低于这个下限时, 服务端**仍然接受登录
+#: 并正常下发会话 id**(看起来一切正常), 但会把会话**降级**: **所有业务命令
+#: 一律静默丢弃** —— build.info / overview_new.data / dailyQuest2025.data /
+#: mall.data ... 全部回 0 字节, 页面表现为"几个账号均显示异常 / 命令无响应";
+#: 只有 cmd.ping 这种不带业务数据的命令还有响应(纯明文 serverNowTime),
+#: 所以特别有迷惑性(看起来"连上了、登录成功了")。
+#:
+#: 实测三档:
+#:   appVersion=12.06.0 → 登录成功, build.info 回 **0 字节**(会话被降级)
+#:   appVersion=12.08.0 → 登录被拒 E100103 ec=28
+#:   appVersion=12.10.0 → 登录成功, build.info **正常返回数据**
+#:
+#: 所以这里取"下限"而不是"固定值": 账号库 / APK 里存的旧版本号会被自动抬到
+#: 12.10.0(将来客户端版本更高也不受影响)。常量本体在 cok_sfs(协议层),
+#: cok_accounts 采集公共字段时也用同一个下限, 免得旧值被写回缓存。
+MIN_APP_VERSION = MIN_APP_VERSION
+
+
+def _ver_tuple(v):
+    """版本号 -> 可比较的元组(见 cok_sfs.ver_tuple)。"""
+    return ver_tuple(v)
+
 
 # 账号凭据模板(从设备/渠道登录复原后填入，提交前请勿硬编码真值)。
 # 必填字段: pfId / platformToken / gameUid / deviceId / uuid / signCode /
@@ -86,7 +112,7 @@ ACCOUNT = {
     "port": 32231,
     "baseActiveKey": "<baseActiveKey>",
     "packageName": "com.hcg.cok.nearme.gamecenter",
-    "appVersion": "12.06.0",
+    "appVersion": MIN_APP_VERSION,
     "luaVersion": "release_12.06.0_25",
     "serverId": "2223",
     "parseRegisterId": "<uuid4>",
@@ -248,6 +274,14 @@ class AccountBusy(CokError):
 #:   第二条连接直接拒绝(AccountBusy), 而不是让服务端去踢我们自己的连接。
 #:
 #: 跨进程(命令扫描器 vs 网页控制台)靠 flock 文件锁(cok_client.account_lock)。
+#: 已登记的活连接: identity -> **list[CokClient]**(2026-11-20 改)
+#:
+#: ⚠️ 为什么是 list 而不是单个: 一个进程里同一个账号会先后建出**多条**连接
+#: (网页自己的 daemon.client、并行引擎各一条、猎人一条……), 它们**同时活着**,
+#: 却共用同一个 identity。原来这里只存最后一条, 于是 `drop_identity` 只能关掉
+#: 那一条, 真正挡路的另一条永远关不掉 —— 用户点「断开连接」后重连, 仍报
+#: 「同账号已有另一条活跃连接」, 而且**永远**连不上。
+#: 改成 list 之后,"按身份断开"才能真的把这一身份下的连接全收干净。
 _LIVE_CONNS = {}
 _LIVE_CONNS_MUTEX = threading.Lock()
 
@@ -272,33 +306,127 @@ def live_connection(identity):
     if not identity:
         return None
     with _LIVE_CONNS_MUTEX:
-        cur = _LIVE_CONNS.get(identity)
-    if cur is None:
-        return None
-    if cur.sock is None:
-        return None
-    # 服务端已经把连接关了的话(sock 还在但已 EOF), 不算"活着" —— 允许重连。
-    if cur.sock_dead():
-        return None
-    return cur
+        lst = list(_LIVE_CONNS.get(identity) or ())
+    for cur in lst:
+        if cur.sock is None:
+            continue
+        # 服务端已经把连接关了的话(sock 还在但已 EOF), 不算"活着" —— 允许重连。
+        if cur.sock_dead():
+            continue
+        return cur
+    return None
+
+
+def live_connections(identity):
+    """该身份下**所有还连着**的连接(可能有多条: 网页自己 + 并行引擎 + 猎人)。"""
+    if not identity:
+        return []
+    with _LIVE_CONNS_MUTEX:
+        lst = list(_LIVE_CONNS.get(identity) or ())
+    out = []
+    for cur in lst:
+        try:
+            if cur.sock is not None and not cur.sock_dead():
+                out.append(cur)
+        except Exception:  # noqa: BLE001
+            continue
+    return out
 
 
 def claim_connection(identity, client):
-    """登记一条活连接(同身份已有活连接时返回 False)。"""
+    """登记一条活连接(同身份可有多条; 重复登记同一条则忽略)。"""
     if not identity:
         return True
     with _LIVE_CONNS_MUTEX:
-        _LIVE_CONNS[identity] = client
+        lst = _LIVE_CONNS.setdefault(identity, [])
+        if not any(x is client for x in lst):
+            lst.append(client)
     return True
 
 
 def release_connection(identity, client=None):
-    """注销一条连接(close 时调用)。"""
+    """注销一条连接(close 时调用)。
+
+    ``client is None`` 表示"清掉全部"(只有测试/强制清理在用);
+    正常路径一定带 client, 只摘掉它自己 —— 否则会把同账号**别人**那条
+    误摘掉, 登记表就再也不是"谁在连着"的真实写照。
+    """
     if not identity:
         return
     with _LIVE_CONNS_MUTEX:
-        if client is None or _LIVE_CONNS.get(identity) is client:
+        lst = _LIVE_CONNS.get(identity)
+        if not lst:
+            return
+        if client is None:
             _LIVE_CONNS.pop(identity, None)
+            return
+        left = [x for x in lst if x is not client]
+        if left:
+            _LIVE_CONNS[identity] = left
+        else:
+            _LIVE_CONNS.pop(identity, None)
+
+
+def all_live_connections():
+    """进程内**所有**还活着的连接(跨账号)。
+
+    用途: 诊断"这个账号到底被谁连着"。线上出过"锁显示 auto-hunt 占用、
+    但网页看不到任何猎人"的情况(2026-11-21)—— 光看锁文件猜不出来,
+    必须能一眼看到"谁建了这条连接、活了多久、发了多少请求"。
+    """
+    out = []
+    with _LIVE_CONNS_MUTEX:
+        items = list(_LIVE_CONNS.items())
+    for identity, lst in items:
+        for cur in lst:
+            try:
+                if cur.sock is None or cur.sock_dead():
+                    continue
+                diag = {}
+                try:
+                    diag = cur.conn_diag() or {}
+                except Exception:  # noqa: BLE001
+                    diag = {}
+                out.append({
+                    "identity": identity,
+                    "owner_tag": getattr(cur, "owner_tag", "") or "-",
+                    "pid": getattr(cur, "owner_pid", None),
+                    "tid": getattr(cur, "owner_tid", None),
+                    "host": getattr(cur, "host", ""),
+                    "port": getattr(cur, "port", 0),
+                    "age": int(diag.get("age") or 0),
+                    "requests": int(diag.get("requests") or 0),
+                    "key_id": getattr(cur, "key_id", None),
+                })
+            except Exception:  # noqa: BLE001
+                continue
+    return out
+
+
+def drop_identity(identity):
+    """强制关掉并注销某账号身份下的**全部**连接, 返回清掉几条。
+
+    ⚠️ 为什么要这个(2026-11-20 线上「无法断开连接」):
+    一个进程里, 同一个账号可能先后留下**多个** CokClient 对象 ——
+    网页自己的、并行引擎的、猎人跑完没关干净的……
+    只 `close()` 手里那个对象, 等于只关掉了"其中一条";
+    真正挡路的往往是**另一条**。
+    用户点「重连」→ 建连前查到这个身份还"活着"→ 报
+    「同账号已有另一条活跃连接」, 且**永远**重连不上(因为那条没人去关)。
+    这里按身份统一收干净, 断开的语义才和用户预期一致。
+    """
+    if not identity:
+        return 0
+    with _LIVE_CONNS_MUTEX:
+        lst = _LIVE_CONNS.pop(identity, [])
+    n = 0
+    for cur in lst:
+        try:
+            cur.close()
+            n += 1
+        except Exception:  # noqa: BLE001
+            continue
+    return n
 
 
 #: 进程内持锁状态。flock 是**按 fd**生效的, 同一进程里另开一个 fd 去 flock
@@ -361,6 +489,73 @@ def _release_lock_once(path):
             pass
 
 
+def _thread_alive(tid):
+    """这个 thread id 对应的线程还在吗?
+
+    `threading.enumerate()` 只返回**还没结束**的线程, 所以已结束的
+    (异常退出 / 正常返回)线程查不到 —— 这正是我们要的判据。
+    """
+    if tid is None:
+        return False
+    try:
+        for t in threading.enumerate():
+            if t.ident == tid:
+                return True
+    except Exception:  # noqa: BLE001
+        return True      # 查不了就当作"还活着"(保守: 不抢锁)
+    return False
+
+
+def _reclaim_stale_lock(path):
+    """回收**泄漏**的账号锁: 进程内持有者线程已经死了。
+
+    ⚠️⚠️ 为什么需要(2026-11-21 线上根因):
+    这把锁是 flock(按 fd 生效)。持有它的线程如果**异常退出**、没走到
+    `__exit__`, 那把 fd 不会被关, flock 也就不会释放 ⇒
+    **这个账号被永久锁死**: 网页轮询/体力/保护罩/背包/点打怪全部报
+    "账号正被占用", 而且**同进程内也抢不回来**(flock 按 fd, 同进程
+    另开一个 fd 也会冲突) ⇒ 只有重启服务才能恢复。
+
+    ⇒ 现在: 取锁失败时先看"进程内记录的持有者线程"是不是已经死了 ——
+    是 ⇒ 判定为泄漏锁, 强行解锁并接管。
+
+    返回 True = 已回收, 调用方应该重试。
+    """
+    with _LOCK_MUTEX:
+        st = _lock_state(path)
+        depth = st.get("depth") or 0
+        tid = st.get("tid")
+        fdd = st.get("fd")
+        if not depth or tid is None or fdd is None:
+            return False
+        if _thread_alive(tid):
+            return False
+    # 持有者线程已经死了 ⇒ 锁泄漏了(没人会来 __exit__) ⇒ 强行解锁
+    try:
+        os.ftruncate(fdd, 0)
+        os.lseek(fdd, 0, os.SEEK_SET)
+        os.write(fdd, b"free\n")
+    except OSError:
+        pass
+    try:
+        fcntl.flock(fdd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fdd)
+    except OSError:
+        pass
+    with _LOCK_MUTEX:
+        st = _lock_state(path)
+        st["fd"] = None
+        st["depth"] = 0
+        st["purpose"] = ""
+        st["tid"] = None
+    log("[!] 回收了泄漏的账号锁(%s): 持有者线程已死, 账号重新可用"
+        % os.path.basename(path))
+    return True
+
+
 @contextlib.contextmanager
 def account_lock(timeout=0.0, purpose="", key=None):
     """占用账号互斥锁(进程内可重入)。
@@ -407,6 +602,10 @@ def account_lock(timeout=0.0, purpose="", key=None):
             except OSError as e:
                 if e.errno not in (errno.EACCES, errno.EAGAIN):
                     raise
+                # ⚠️ 拿不到锁时先看是不是**泄漏的锁**(持有者线程已死):
+                #    是就回收掉再抢 —— 否则这个账号会被永久锁死(2026-11-21 线上根因)。
+                if _reclaim_stale_lock(path):
+                    continue
                 if time.time() >= deadline:
                     raise AccountBusy(
                         "账号正被占用(同账号只允许一个连接)%s"
@@ -666,7 +865,60 @@ def encode_param(value, type_name):
     return value
 
 
+def _resp_is_empty(decoded):
+    """这条响应是不是"空壳"(有命令名但没有有效 params)。
+
+    ⚠️ 为什么需要它(2026-11-20 线上「日常一键领取全不好用」根因):
+
+    服务端把会话降级 / 丢掉新连接的首条业务请求时, **照样会回**一条
+    `p.c` == 请求名的帧, 只是里面没有真正的 params —— `_decode_response`
+    于是走 `__raw__` 兜底, 返回 `{"__raw__": obj}`; 参数是空 dict 时
+    返回 `{"__qqq__": None, "__cmd__": ..., "__params__": {}}`。
+    这两种都**不是**有效响应, 但命令名对得上, 老代码就当成功返回了:
+      * 上层拿到空 dict ⇒ 页面/自动化"读不到数据";
+      * 真正那条数据帧还在 socket 里 ⇒ 下一次 `_recv_exact(3)` 读到的是
+        它**载荷中间**的字节 ⇒ 帧头错位 ⇒ `unknown type 0x.. at 0`。
+
+    所以这里把"空壳"识别出来, 让调用方继续等真正的数据帧(而不是返回空)。
+    """
+    if not isinstance(decoded, dict):
+        return False
+    if "__raw__" in decoded and len(decoded) <= 2:
+        return True
+    p = decoded.get("__params__")
+    if p is not None and not p:
+        # 空 dict / 空 list 都算空壳; 有 __qqq__ 也不代表有数据
+        return True
+    return False
+
+
 class CokClient(object):
+    #: 请求命令名 → 服务端实际回的命令名。
+    #:
+    #: ⚠️ 服务端对少数命令回的 `p.c` 和请求名不一样, 精确匹配就永远等不到
+    #: (2026-11-19 实测): `login.init` 的响应里 `p.c` 是 **`init`**,
+    #: 响应体 17KB, `p.p = {qqq: 密钥ID, rlQW45Y: hex}`, 解出来就是背包数据。
+    #: 没有这张表时, 那个 17KB 的帧被当成推送丢掉, 命令一直等到超时。
+    RESP_ALIASES = {
+        "login.init": ("init",),
+        # ⚠️ 服务端的 `p.c` **不能当"响应命令名"用**(2026-11-20 抓帧实测):
+        #    build.info            -> 回 `init`
+        #    overview_new.data     -> 回 `push.server.action`
+        #    dailyQuest2025.data   -> 回 `overview_new.data`(← 上一条的!)
+        # 也就是说 `p.c` 是"服务端这条消息自己的名字", 号跟请求对不上;
+        # 真正的响应**就是服务端下一条主动推的数据帧**(中间夹着 push.server.action
+        # 这类推送)。
+        #   ⇒ 老代码按 `p.c == 请求名` 精确匹配 ⇒ 大部分命令"无响应",
+        #     而帧还留在 socket 里 ⇒ 后续命令读到错位字节 ⇒ `unknown type 0x78 at 0`。
+        # 现在: 请求之后**第一帧业务数据**(非推送)就算本命令的响应。
+        "build.info": ("init", "build.info"),
+        "overview_new.data": ("push.server.action", "overview_new.data"),
+        "dailyQuest2025.data": ("overview_new.data", "dailyQuest2025.data"),
+    }
+    #: 推送类命令名(服务端主动下发, **不是**任何请求的响应)。
+    #: 读到这些要跳过继续等; 也用来判断"这一帧是不是业务数据"。
+    PUSH_CMDS = ("push.server.action", "push.notice", "push.chat")
+
     def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, timeout=30.0, account=None):
         # ⚠️ 超时**永远不能是 None**(None = 阻塞模式): 服务端把连接踢掉后
         # recv 会永远不返回, 整个进程卡死。兜一个默认值。
@@ -698,6 +950,12 @@ class CokClient(object):
             dv = defaults.get(key)
             if dv and not _is_placeholder(dv):
                 self.account[key] = dv
+        # ⚠️ appVersion 下限(2026-11-19): 游戏服已升到 12.10.0, 老版本客户端
+        # 登录会被"降级" —— 会话建立成功但**所有业务命令被静默丢弃**(回 0 字节)。
+        # 账号库 / APK 种子里存的旧版本号在这里统一抬到下限。
+        cur_ver = str(self.account.get("appVersion") or "")
+        if _ver_tuple(cur_ver) < _ver_tuple(MIN_APP_VERSION):
+            self.account["appVersion"] = MIN_APP_VERSION
         if not self.account.get("parseRegisterId"):
             # This is an installation registration marker, not an account
             # credential. A locally generated UUID is valid for Android
@@ -760,6 +1018,37 @@ class CokClient(object):
         #: 响应和推送都会调一次。用来被动学习"服务端下发的道具实例 uuid"
         #: (玩家背包没有只读接口, 只能从下发事件里学)。
         self.on_response = None
+        # ⚠️⚠️ **同一条 socket 的 I/O 互斥锁**(2026-11-21 线上根因修复)。
+        #
+        # 这个协议**不是多路复用**的: 一条连接上, 请求和响应必须严格一问一答。
+        # 以前 `call()` 没有任何锁, 于是两个线程(网页轮询 / 猎人 / 背包刷新 /
+        # 推送监听)同时用同一个 CokClient 发命令时:
+        #   * A 发出请求1, B 发出请求2;
+        #   * A 先读到响应2 —— 那是 B 的! A 把它当成自己的结果返回了;
+        #   * B 一直等不到响应1 -> 超时 -> 重发 -> 请求越堆越多。
+        # 线上日志里的铁证(2026-11-21):
+        #   "[!] al.showhelp 用退路认了 p.c=al.task.get.published 的帧"
+        #   "[!] al.donate.rank.today 用退路认了 p.c=science.data.init 的帧"
+        #   "[!] 帧解析失败(unpack_from requires a buffer of at least 49287 bytes
+        #      for unpacking 2 bytes at offset 49285 (actual buffer size is 33))"
+        # —— 最后那条是**帧错位**: 一个线程把另一个线程的载荷当帧头解了,
+        # 于是后面整条连接全是垃圾(滑窗重对齐、`unknown type 0x..` 连环)。
+        #
+        # ⇒ 现在所有会读 socket 的入口(call / receive_pushes)都持这把锁,
+        #   同一条连接上永远只有一个线程在等响应。
+        self._io_lock = threading.RLock()
+
+    def _io(self):
+        """取这条连接的 I/O 锁(懒加载)。
+
+        有些地方用 `CokClient.__new__(CokClient)` 直接造对象(测试里),
+        绕过了 `__init__` ⇒ 锁可能不存在 ⇒ 这里兜底建一个。
+        """
+        lk = getattr(self, "_io_lock", None)
+        if lk is None:
+            lk = threading.RLock()
+            self._io_lock = lk
+        return lk
         # 登录后服务端下发的 `init` 推送(全局状态)。**只在这里下发**的数据
         # 有: cargo(码头宝箱的奖励物品/刷新时间)、building、assets 等。
         # 不缓存下来的话, 这些数据就永远拿不到 —— 端口卡片第一行
@@ -814,7 +1103,17 @@ class CokClient(object):
         """
         other = live_connection(self.conn_identity)
         if other is not None and other is not self:
-            if not force:
+            # ⚠️ **同进程**里的"占用"多半不是真占用, 而是上一轮同步/并行引擎
+            # 留下的**还没被任何人持有**的残留连接(它甚至在 CLOSE_WAIT 里)。
+            # 这时还去逼用户"先停掉正在占用这个账号的任务"是死路:
+            # 那条连接没有任何页面入口能关掉它 —— 用户看到的就是
+            # 「点了重连, 报同账号已有另一条活跃连接, 永远连不上」。
+            # ⇒ 同进程内直接接管(force 语义), 只有**跨进程**才提示用户。
+            try:
+                same = (getattr(other, "owner_pid", None) == os.getpid())
+            except Exception:  # noqa: BLE001
+                same = False
+            if not force and not same:
                 raise AccountBusy(
                     "同账号已有另一条活跃连接(游戏服只保留最新的一条): "
                     "请先停掉正在占用这个账号的任务"
@@ -824,6 +1123,11 @@ class CokClient(object):
                        getattr(other, "conn_identity", "?")))
             try:
                 other.close()
+            except Exception:  # noqa: BLE001
+                pass
+            # 保险: 登记表可能还指向别的对象(同一身份被反复建连过)
+            try:
+                drop_identity(self.conn_identity)
             except Exception:  # noqa: BLE001
                 pass
         last = None
@@ -885,28 +1189,39 @@ class CokClient(object):
         """
         return len(head) >= 2 and head[0] == 0x78 and ((head[0] << 8) | head[1]) % 31 == 0
 
+    def _skip(self, n):
+        """丢掉缓冲里的 n 个字节(不够就从 socket 补读)。"""
+        while len(self.rbuf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise CokError("连接被服务端关闭（需要 %d 字节，只收到 %d 字节）"
+                               % (n, len(self.rbuf)))
+            self.rbuf += chunk
+        self.rbuf = self.rbuf[n:]
+
     def _read_zlib_stream(self, seed=b""):
-        """把 socket 里的字节当成**一整条 zlib 流**读到结束。
+        """把 socket 里的字节当成**一整条裸 deflate 流**读到结束。
 
-        服务端对超大响应(实测: login.init 的 95 万字节玩家全量数据)会**不带
-        帧长度**直接发一条裸 zlib 流 —— 这时帧头的 3 个字节其实就是 zlib 流的
-        头两个字节, 长度字段是假的(读出来只有 39936, 实际 13 万)。
-        所以这里不能用长度, 只能解到 zlib 流自然结束。
+        ⚠️ 2026-11-19 三个实测出来的坑(游戏服升到 12.10.0 后才暴露):
 
-        ⚠️ 2026-11-18 切号后 0x40 根因: 首条业务请求被服务端丢弃时, 服务端
-        其实回了一个**错误帧**(不是静默无响应) —— 旧代码按"压缩帧"解它,
-        zlib.error 后把 rbuf 清空, 迟到的 login.init 大流到来时帧头已经错位,
-        解析出 `unknown type 0x40 at 0`。修复: zlib 解不动的短帧直接丢弃
-        继续读下一个帧头(与心跳帧同策略), 让迟到的正确响应自己落位。
+        1. **长度字段不可信**: 服务端的大响应帧(实测 14KB 帧)帧头的长度字段
+           与实际流长度经常对不上, 所以这里**一律不用长度**, 解到 deflate 流
+           自然结束为止。
+        2. **服务端的 adler32 校验和是错的**(实测: 下发 6d650500, 实际算出
+           7a65a11e)。`zlib.decompress` 会因此报 "incorrect data check" 直接
+           失败 —— 所以这里用 **raw deflate**(wbits=-15), 不校验 adler32。
+        3. 流后面多出来的字节(adler32 + 后续帧)必须退回缓冲, 否则后面全错位。
+
+        seed 是已经读出来的**裸 deflate 数据**(不含 zlib 的 2 字节头)。
         """
-        d = zlib.decompressobj()
+        d = zlib.decompressobj(-15)
         out = []
         data = seed + self.rbuf
         self.rbuf = b""
         while True:
             try:
                 out.append(d.decompress(data))
-            except zlib.error:
+            except zlib.error as e:
                 # 不是我们的流(短错误帧 / 心跳): 丢弃已读字节, 下一轮
                 # 从 socket 重新对齐帧头。
                 break
@@ -921,47 +1236,275 @@ class CokClient(object):
             data = chunk
         return b"".join(out)
 
+    def _skip_adler32(self):
+        """吃掉 zlib 流尾部的 4 字节 adler32(raw deflate 不消费它)。
+
+        ⚠️ zlib 流的格式保证: `CMF FLG + deflate 数据 + adler32(4)`。
+        raw deflate(wbits=-15) 解到 eof 就停, **不消费** adler32。
+        帧头声明的长度如果只覆盖到 deflate 末尾, 那 4 个字节就还在 socket 里 ——
+        不吃掉它, 下一帧的帧头就变成 adler32 的前 3 字节 ⇒ 永久错位。
+
+        读不到(服务端没发/连接已关)时**原样退回**, 绝不能吃掉下一帧的头。
+        """
+        if self.sock is None:
+            return
+        old = None
+        try:
+            old = self.sock.gettimeout()
+            self.sock.settimeout(2.0)
+        except Exception:  # noqa: BLE001
+            old = None
+        chunk = b""
+        try:
+            chunk = self.sock.recv(4)
+        except Exception:  # noqa: BLE001
+            chunk = b""
+        finally:
+            try:
+                if old is not None:
+                    self.sock.settimeout(old)
+            except Exception:  # noqa: BLE001
+                pass
+        if len(chunk) < 4:
+            # 没凑满 4 字节 ⇒ 不是 adler32(或者还没到) ⇒ 退回去, 宁可不跳也不吃错
+            self.rbuf = chunk + self.rbuf
+
+    def _read_zlib_payload(self, length=None):
+        """读一条压缩帧的载荷并解压。返回 (SFS 值, 是否成功)。
+
+        ⚠️⚠️ **帧边界必须在解压之前就锁死**(2026-11-21 线上根因修复)。
+
+        旧实现是"先流式解到 eof, 边界靠运气": 一旦 `zlib.decompress` 抛错
+        (数据根本不是 deflate 流), 我们已经不知道消费了多少字节 ⇒ 下一轮
+        `_recv_exact(3)` 从**载荷中间**读 ⇒ 帧头错位 ⇒
+        `unknown type 0x.. at 0` ⇒ 只能滑窗一个字节一个字节地重扫 ⇒
+        十万字节的载荷被整个丢掉(线上日志 rbuf=103618 就是这么来的)。
+
+        现在:
+          1. **先按帧头声明的长度把载荷读满** —— 边界在这一刻就确定了;
+          2. 再按 raw deflate 流式解到 eof(流不够长就从 socket 继续补读);
+          3. 解完把多余的字节(adler32 + 下一帧)退回缓冲。
+
+        这样即使长度字段失真也**不会错位**:
+          * 长度偏大 → 多读进来的下一帧字节落在 `unused_data` 里, 退回去即可;
+          * 长度偏小 → 解压时发现流没结束, 从 socket 接着补读;
+          * 解压失败 → 边界仍然清楚(已消费 length 字节), 下一帧从正确位置开始,
+            **不需要滑窗重扫**。
+        """
+        # 1) 按帧头长度读满载荷(锁死帧边界)
+        if length is not None and length >= 2:
+            data = self._recv_exact(length)
+            self.rbuf = b""
+        else:
+            data = self.rbuf
+            self.rbuf = b""
+        if len(data) < 2:
+            return None, False
+        # 载荷头两字节必须是合法的 zlib 头(CMF=0x78 且 (CMF<<8|FLG)%31==0),
+        # 否则这帧不是压缩帧 —— 但**边界已经锁死**(上面按 length 读满了),
+        # 所以直接放弃这帧即可, 不需要滑窗重扫。
+        if not (data[0] == 0x78 and ((data[0] << 8) | data[1]) % 31 == 0):
+            return None, False
+        # 2) raw deflate(wbits=-15) 流式解到 eof
+        d = zlib.decompressobj(-15)
+        out = []
+        # ⚠️⚠️ **zlib 头只能跳一次**(2026-11-21 线上根因修复)。
+        # 旧代码在"无 length"分支里已经 `data = data[2:]` 跳过一次, 后面
+        # `payload = data[2:]` **又跳了一次** ⇒ 每次走心跳分支(zlib 头跨帧)
+        # 就丢掉 deflate 流的**头 2 个字节** ⇒ 解压失败 ⇒ 只能滑窗 1 字节
+        # 重对齐 ⇒ 把十万字节的载荷整个丢掉(线上 rbuf=111416 / 65502 连环
+        # "unknown type 0x.. at 0"就是这么来的), 连接从此报废。
+        payload = data[2:]          # 跳过 zlib 头(CMF/FLG) —— 只跳这一次
+        while True:
+            try:
+                out.append(d.decompress(payload))
+            except zlib.error:
+                # 解不动 ⇒ 这帧不是我们要的流。但**边界仍然清楚**
+                # (上面已经按 length 读满了) ⇒ 直接放弃这帧即可,
+                # 下一帧从正确位置开始, 不需要滑窗重扫。
+                return None, False
+            if d.eof:
+                break
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise CokError("连接被服务端关闭（zlib 流未结束）")
+            payload = chunk
+        if d.unused_data:
+            # 顺序是 [adler32(4)][下一帧 ...]; raw deflate 不消费 adler32 尾巴,
+            # 必须跳过这 4 字节, 只把"下一帧"退回 rbuf, 否则下一帧的帧头
+            # 就是 adler32 的前 3 字节 ⇒ 帧错位 ⇒ unknown type 0x40 at 0。
+            # ⚠️ unused_data 可能不足 4 字节(服务端提前关闭连接), 此时只退回剩余
+            if len(d.unused_data) >= 4:
+                self.rbuf = d.unused_data[4:] + self.rbuf
+            else:
+                self.rbuf = d.unused_data + self.rbuf
+        else:
+            # ⚠️⚠️ **adler32 可能还在 socket 里**(2026-11-21 线上根因修复)。
+            #    帧头声明的长度有时**只覆盖 zlib 头 + deflate 数据**, 不含
+            #    尾部那 4 字节 adler32 ⇒ deflate 正好在载荷末尾结束 ⇒
+            #    `d.unused_data` 是空的 ⇒ 那 4 个字节还躺在 socket 里。
+            #    不吃掉它 ⇒ 下一帧的"帧头"变成 adler32 的前 3 字节 ⇒
+            #    永久错位 ⇒ 滑窗 1 字节重对齐把整条载荷丢掉
+            #    (线上 rbuf=111416 / 77156 连环 unknown type 0x.. at 0)。
+            #    ⇒ zlib 流的格式保证 adler32 一定紧跟在 deflate 后面, 这里补吃。
+            self._skip_adler32()
+        try:
+            return read_value(Reader(b"".join(out))), True
+        except (ValueError, IndexError):
+            return None, False
+
     def _recv_frame(self):
         while True:
             head = self._recv_exact(3)
             flags = head[0]
             length = (head[1] << 8) | head[2]
-            # 「裸 zlib 流」帧: 帧头 3 字节就是 zlib 流的开头(0x78 0x9c ...),
-            # 长度字段无效 —— 必须解到流自然结束, 否则后面所有帧都错位。
-            if flags & 0x20 and self._is_zlib_head(head[:2]):
-                payload = self._read_zlib_stream(head)
-                try:
-                    obj = read_value(Reader(payload))
-                except ValueError:
-                    # 流 ended 但内容不是完整 SFS 值(半帧/错位残留):
-                    # 当作噪声丢弃, 从下一个帧头重新对齐。
-                    continue
-                return flags, obj, obj
-            payload = self._recv_exact(length)
+            # ⚠️⚠️ **zlib 头自己就是帧的起点**(2026-11-21 线上根因):
+            #    服务端发大包时, 压缩数据**前面不一定有 flags+length 帧头** ——
+            #    实测原始字节: `a8 00 03 | 35 cd 78 | 9c <deflate...> | adler32(4)`,
+            #    也就是 `78 9c` 这个 zlib 头**跨在心跳帧和压缩数据之间**。
+            #    旧代码把 0x78 当 flags ⇒ 0x78 & 0x20 == 0 ⇒ 当普通帧 ⇒
+            #    SFS 解析必失败 ⇒ 滑窗 1 字节重对齐 ⇒ 把整条载荷丢掉
+            #    (线上 rbuf=111416 / 77156 连环 unknown type 0x.. at 0)。
+            # ⇒ 识别到合法 zlib 头 ⇒ 直接按压缩帧解(没有帧头、没有长度)。
+            if flags == 0x78 and ((0x78 << 8) | head[1]) % 31 == 0:
+                self.rbuf = head + self.rbuf
+                obj, ok = self._read_zlib_payload()
+                if ok:
+                    return 0xa0, obj, obj
+                continue
+            # ⚠️ 压缩帧: **载荷开头两字节**才是 zlib 头, 不是帧头!
+            # 旧代码拿 head[:2](=flags + 长度高位)去判断, head[0] 是 flags
+            # 永远不可能等于 0x78 ⇒ 流式分支是死代码, 一律走
+            # "按长度读满 → zlib.decompress"。而服务端(12.10.0)的长度字段
+            # 经常失真、adler32 还算错 ⇒ 必然 zlib.error ⇒ drain() 把 socket
+            # 冲干净 ⇒ 后面所有帧错位, 表现为"命令无响应"。
+            # 现在改成: 看载荷头 → 裸 deflate 流式解。
             if flags & 0x20:
-                try:
-                    payload = zlib.decompress(payload)
-                except zlib.error:
-                    # 服务端心跳帧: flags=0xa8, 载荷只有 2 字节 "Yv" —— 它带
-                    # 0x20(压缩) 位但根本不是压缩数据。以前在这里直接抛
-                    # zlib.error, 把整个命令判成失败。心跳没有内容, 丢掉继续读。
-                    if length <= 16:
+                if flags == 0xa8:
+                    # ⚠️ 心跳帧(flags=0xa8)格式实测(2026-11-21 chk57 210KB 流):
+                    #   帧头 a8 00 03, 载荷 3 字节 = [1字节心跳] + [zlib 头第一字节 0x78]
+                    #   zlib 头第二字节 0x9c 在下一字节(不在心跳帧载荷里)
+                    #   ⇒ 服务端把 zlib 头**跨在心跳帧和下一帧之间**!
+                    #   旧代码: 退回 chunk[-2:] 作为 zlib 头，但实测载荷末尾 2 字节
+                    #   是 [fb 78]，只有最后 1 字节 0x78 是 zlib 头第一字节，
+                    #   第二字节 0x9c 已经在 chunk 外面 ⇒ 永远匹配不上完整 zlib 头
+                    #   ⇒ 0x9c 被当成下一帧 flags ⇒ 0x9c 0x00 0x14 当帧头 ⇒ 错位。
+                    # 修复: 如果 chunk 最后 1 字节是 0x78，从 socket 再读 1 字节(0x9c),
+                    #   把 0x78 0x9c 作为完整 zlib 头退回 rbuf，进入压缩帧处理。
+                    if length < 1:
+                        self._recv_exact(length)
                         continue
-                    raise
-            try:
-                obj = read_value(Reader(payload))
-            except ValueError:
-                # SFS 解析失败(unknown type / 越界): 帧错位或截断。
-                # 旧行为是把 ValueError 抛给调用方 —— 调用方重试时 rbuf 里
-                # 还压着错位字节, 于是每次都失败(2026-11-18 切号后
-                # `unknown type 0x40 at 0` 连环失败就是这个)。
-                # 现在: 丢帧 + drain 重新对齐, 让调用方重试能拿到正确响应。
-                self.drain()
-                raise CokError("响应帧解析失败(unknown/truncated), 已重置缓冲重试")
-            break
-        # 注意: 不要用 flatten() —— 响应里 "p.c" 既是命令名又是顶层数字 c,
-        # flatten 会因键冲突覆盖, 导致按命令名匹配响应失效。用原始嵌套结构。
-        return flags, obj, obj
+                    chunk = self._recv_exact(length)
+                    n = len(chunk)
+                    if n >= 1 and chunk[-1] == 0x78:
+                        # zlib 头第一字节在心跳帧载荷末尾，再读 1 字节
+                        try:
+                            nxt = self._recv_exact(1)
+                        except CokError:
+                            # 服务端提前关闭连接，放弃这个 zlib 头
+                            continue
+                        # ⚠️⚠️ **偷来的这个字节必须验证**(2026-11-21 线上根因):
+                        # 旧代码"读到 1 个字节就当成 zlib 头第二字节", 但它有
+                        # 可能是**下一帧的 flags 字节**! 一旦这样, 我们就把下一帧
+                        # 的帧头吃掉了 ⇒ 从这里开始整条连接永久错位 ⇒
+                        # `unknown type 0x.. at 0` 连环 + 滑窗重对齐把十万字节
+                        # 的载荷整个丢掉(线上 rbuf=103618 就是这么来的)。
+                        # ⇒ 只有当这个字节**确实能让 zlib 头成立**
+                        #   ((0x78<<8|b) % 31 == 0, 如 0x789c) 才当 zlib 头;
+                        #   否则**原样退回缓冲**, 按正常帧头继续。
+                        if ((0x78 << 8) | nxt[0]) % 31 == 0:
+                            self.rbuf = chunk[-1:] + nxt + self.rbuf
+                            obj, ok = self._read_zlib_payload()
+                            if ok:
+                                return 0xa8, obj, obj
+                            continue
+                        # ⚠️ 不是 zlib 头 ⇒ 这 1 个字节是**下一帧的 flags**,
+                        #    必须原样退回, 否则下一帧的帧头就丢了。
+                        self.rbuf = nxt + self.rbuf
+                    # 其余是心跳内容, 丢掉
+                    continue
+                # 普通压缩数据帧: 载荷**整体**按帧头长度读满(边界在这一刻锁死),
+                # 再统一解压。zlib 头的合法性检查放在 `_read_zlib_payload` 里 ——
+                # 它在读满之后才检查, 所以"这帧其实不是压缩帧"时边界依然清楚,
+                # 下一帧从正确位置开始, **不需要滑窗重扫**
+                # (旧实现: 先偷 2 字节判断 zlib 头 → 不合法时只补读 length-2
+                #  字节 → 边界虽然对, 但后面那次"流式解"会读穿下一帧 ⇒ 错位)。
+                if length < 2:
+                    self._recv_exact(length)
+                    continue
+                obj, ok = self._read_zlib_payload(length=length)
+                if ok:
+                    return flags, obj, obj
+                # 解压失败：这帧的边界已锁死, 继续下一帧即可
+                continue
+            # ⚠️ 用滑动窗口找合法帧头:
+            #   - 服务端可能发心跳/推送/login.init 之外的其他帧,
+            #     它们的 flags+length 跟我们按"先 3 字节定长再读"的协议
+            #     不一定对得上 ⇒ 一旦按错的 length 读 payload, 后面 socket
+            #     全程错位(实测 login.init 连环 unknown type 0x40/0x71/0xda/0xf4...,
+            #     长度字段 1~9 万字节全都对不上真实帧边界)。
+            #   - 老代码"丢 payload 继续读"会让错位永久化。
+            # 新策略: 把 3 字节头退回 rbuf, 然后**滑动窗口**扫描
+            # rbuf 寻找下一个看起来像合法帧头的位置:
+            #   ① flags 带 0x80 且 (flags & ~0x38) 是合理的 0x80/0xa0/0xa8/0x88/0x98
+            #   ② length 在 1..16MB(给大响应留空间)
+            #   ③ rbuf 凑齐 3+length 字节再尝试 SFS 解析
+            #   解析失败 → 滑窗跳过 1 字节, 继续找。rbuf 不够就阻塞读 socket。
+            #   flags 合法性用宽松判断: 最高位 0x80 = "有帧头", 低 5 位
+            #   里只要不超过 0x3f 都接受(给未来 flags 扩展留余地)。
+            # ⚠️ 普通数据帧(0x20 位=0)的长度上限必须限制:
+            #   这些帧没有 zlib 头, 长度字段必须可信; 错位后读到巨大的 ln
+            #   (例如 0x54=84 或 0xf8=248) 会 wastefully 尝试读 1.6MB 然后
+            #   SFS 解析失败, 浪费大量时间。实际普通帧都 < 64KB, 超过这个值
+            #   几乎一定是错位。压缩帧(0x20 位=1)长度字段经常失真, 上限放宽。
+            self.rbuf = head + self.rbuf
+            while True:
+                if len(self.rbuf) >= 3:
+                    h0 = self.rbuf[0]
+                    ln = (self.rbuf[1] << 8) | self.rbuf[2]
+                    is_compressed = bool(h0 & 0x20)
+                    max_len = 16 * 1024 * 1024 if is_compressed else 64 * 1024
+                    looks_like_frame = (
+                        (h0 & 0x80) and
+                        (h0 & 0x40) == 0 and  # 0xa0/0xa8/0x80/0x88/0x98 都过, 0xc0+/0xe0+ 不过
+                        0 < ln <= max_len
+                    )
+                    if looks_like_frame and len(self.rbuf) >= 3 + ln:
+                        payload = self.rbuf[3:3 + ln]
+                        # 先尝试 SFS 解析; 解析失败则滑窗跳过 1 字节
+                        try:
+                            obj = read_value(Reader(payload))
+                        except (ValueError, IndexError, struct.error) as e:
+                            log("[!] 帧解析失败(%s), 滑窗跳过 1 字节重对齐 (rbuf=%d)"
+                                % (e, len(self.rbuf)))
+                            self.rbuf = self.rbuf[1:]
+                            continue
+                        except Exception as e:  # noqa: BLE001
+                            # 其他解析异常(struct.error / UnicodeDecodeError 等)
+                            # 也当作候选帧解析失败, 滑窗跳过 1 字节
+                            log("[!] 帧解析异常(%s), 滑窗跳过 1 字节重对齐 (rbuf=%d)"
+                                % (e, len(self.rbuf)))
+                            self.rbuf = self.rbuf[1:]
+                            continue
+                        # 普通数据帧: 同时要检查 payload 看起来不像压缩帧
+                        # (压缩帧 0x20 已经在上面 flags&0x20 分支处理)
+                        if h0 & 0x20:
+                            # 理论走不到这里(0xa0 已被上面分支吃掉),
+                            # 出现就说明 flags 已经被错误识别为 0x20 之外的值,
+                            # 这里保守滑窗跳过 1 字节
+                            self.rbuf = self.rbuf[1:]
+                            continue
+                        self.rbuf = self.rbuf[3 + ln:]
+                        return h0, obj, obj
+                    elif not looks_like_frame:
+                        # 当前字节不可能作帧头, 滑窗跳过 1 字节
+                        self.rbuf = self.rbuf[1:]
+                        continue
+                # rbuf 不够 3+length 或候选头需要更多字节: 从 socket 补
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    raise CokError("连接被服务端关闭（滑窗扫描中）")
+                self.rbuf += chunk
 
     def drain(self):
         """丢掉 socket 里残留的字节(错位后可能有迟到的旧响应)。
@@ -1134,9 +1677,19 @@ class CokClient(object):
 
         实测: 新连接登录后, 服务端会**丢弃第一条加密业务请求**(不返回任何东西),
         重发同一条即可正常响应。所以这里默认在超时后自动重发一次。
+
+        ⚠️⚠️ **全程持 `self._io_lock`**(2026-11-21): 这个协议是一问一答的,
+        不是多路复用。同一条连接上两个线程同时 call 会互相读走对方的响应帧
+        (线上日志: "al.showhelp 用退路认了 p.c=al.task.get.published 的帧"),
+        严重的还会把整条连接读歪(帧错位 → unknown type 连环)。
         """
         if self.key is None:
             raise CokError("尚未登录")
+        with self._io():
+            return self._call_locked(cmd, params, retries, timeout)
+
+    def _call_locked(self, cmd, params=None, retries=1, timeout=None):
+        """`call()` 的实现体(调用方必须已持 `self._io_lock`)。"""
         sock = self.sock
         previous_timeout = None
         self.req_count += 1
@@ -1151,7 +1704,7 @@ class CokClient(object):
             last = None
             for attempt in range(retries + 1):
                 try:
-                    return self._call_once(cmd, params)
+                    return self._call_once(cmd, params, timeout=timeout)
                 except socket.timeout as e:
                     last = e
                     if attempt < retries:
@@ -1179,7 +1732,7 @@ class CokClient(object):
                 except OSError:
                     pass
 
-    def _call_once(self, cmd, params=None):
+    def _call_once(self, cmd, params=None, timeout=None):
         self.seq += 1
         t = int(time.time())
         p = {
@@ -1201,39 +1754,134 @@ class CokClient(object):
                 p[k] = encode_param(spec["value"], spec["type"])
         plain = encode_object(p)
         cipher = xor_buf(plain, self.key)
+        # ⚠️ `_cok_` 必须等于请求发出去的值(2026-11-20 抓帧实证):
+        # 服务端**不保证**回显 `p.c`, 但它会在解密的 params 里带
+        # `p.p._cok_ = "<cok_prefix><seq>"` —— 那才是"这条响应用于哪个请求"
+        # 的唯一可靠依据。之前按 p.c 猜(别名表 + 非推送就认)会在
+        # 一条命令响应滞后/错帧时把**上一条的数据**当成这一条的结果。
         env = {
             "p": {"p": {"params": cipher}, "r": TypedInt(-1, SFS_INT), "c": cmd},
             "a": TypedInt(13, SFS_SHORT),
             "c": TypedInt(1, SFS_BYTE),
         }
+        self._pending_cok = p["_cok_"]
         self._send_frame(env)
         # Keep Android field diagnostics useful without writing account data,
         # session keys, request bodies, or random replay-prevention values.
         log("[protocol] tx cmd=%s seq=%d params_bytes=%d" %
             (cmd, self.seq, len(plain)))
 
-        deadline = time.time() + self.timeout
+        # ⚠️ deadline 必须跟着**调用方给的 timeout** 走(2026-11-22):
+        #    以前只把 timeout 设到 socket 上, deadline 却永远用 self.timeout(30 秒)
+        #    ⇒ 读兵种库存明明只要 0.1 秒, 却要干等 30 秒(打怪启动被拖成半分钟)。
+        deadline = time.time() + (timeout if timeout is not None else self.timeout)
+        last_push = None
+        last_push_cmd = ""
         while True:
             flags, obj, f = self._recv_frame()
             rcmd = self._resp_cmd(obj)
-            if rcmd == cmd:
+            decoded = None
+            # ① 首选: 解密后的 params 里 `_cok_` 与本次请求一致 ⇒ 铁定是本命令的响应
+            _foreign = False
+            try:
                 decoded = self._decode_response(obj, cmd)
-                log("[protocol] rx cmd=%s flags=0x%02x" % (cmd, flags))
-                # 响应里也可能带新状态(如 cargo.reward 回的新宝箱状态)
+            except Exception as e:  # noqa: BLE001
+                # ⚠️ 解密失败说明这帧不是我们的响应（可能是推送、心跳、或其它命令的帧）。
+                # 旧代码静默吞掉异常 → 后面按 p.c 退路认帧 → 把别的命令的数据当成
+                # 本命令结果返回。现在：打印警告，但不中断循环，继续等下一帧。
+                decoded = None
+                if rcmd and not str(rcmd).startswith("push."):
+                    log("[!] %s 响应帧解密失败: %s (rcmd=%s, 可能是推送/其它帧)"
+                        % (cmd, e, rcmd))
+                # 兜底：如果 rcmd 不是推送且看起来像业务响应，尝试原始 obj 当 decoded
+                if rcmd and not str(rcmd).startswith("push.") and isinstance(obj, dict):
+                    decoded = obj  # 至少让下面的退路逻辑能工作
+            if decoded is not None and not _resp_is_empty(decoded):
+                # ⚠️⚠️ `_cok_` 在 **`__params__` 里面**(2026-11-21 线上根因):
+                # `_decode_response` 返回的是
+                #   {"__qqq__":…, "__cmd__":…, "__params__": {… 解密后的参数 …}}
+                # 而服务端回显的 `_cok_` 就在那层参数里(实测:
+                # params 字段 = ['_cok_', 'army', 'm'])。
+                # 旧代码读的是**顶层** `decoded.get("_cok_")` —— 永远是 None ⇒
+                # "匹配 _cok_"这条**主匹配路径从来没生效过**, 线上 100% 的响应
+                # 都是"(匹配 p.c)"或"用退路认了 p.c=… 的帧"。
+                # ⇒ 后果: 只要服务端把别的命令的帧排在这条前面(推送、心跳、
+                #    上一条命令的滞后响应), 就会把**别的命令的数据**当成这条的
+                #    结果返回 —— 线上日志里的
+                #    "al.showhelp 用退路认了 p.c=al.task.get.published 的帧"
+                #    就是这么来的。
+                params = decoded.get("__params__")
+                if not isinstance(params, dict):
+                    params = {}
+                got_cok = str(params.get("_cok_") or decoded.get("_cok_") or "")
+                # ⚠️ **只有"看起来确实是我们的标记"才拿它做判定**。
+                # 我们的标记格式 = 6 位随机前缀 + 6 位序号 = 12 位数字。
+                # 服务端要是回显成别的形状(或者某个命令压根不带这个字段),
+                # 就当"没有标记" —— 继续走 p.c 退路, 绝不能把正常帧判成异帧。
+                _mine = (len(got_cok) == 12 and got_cok.isdigit()
+                         and got_cok.startswith("%06d" % self.cok_prefix))
+                if _mine and got_cok == self._pending_cok:
+                    log("[protocol] rx cmd=%s flags=0x%02x (匹配 _cok_)"
+                        % (cmd, flags))
+                    self._maybe_merge_cargo(decoded)
+                    return decoded
+                # ⚠️ **带我们的标记但对不上 ⇒ 铁定不是本命令的响应**。
+                #    绝不能按 p.c 名字兜底接受它 —— 那正是"把别的命令的数据
+                #    当成本命令结果"的根源(线上: al.showhelp 认走了
+                #    al.task.get.published 的帧)。跳过, 继续等自己那条。
+                _foreign = _mine and got_cok != self._pending_cok
+                if _foreign:
+                    log("[protocol] rx cmd=%s flags=0x%02x (_cok_=%s ≠ 本次 %s, 跳过)"
+                        % (cmd, flags, got_cok, self._pending_cok))
+            # ② 退路: p.c 恰好等于请求名(老行为, 兼容性最好)
+            alias = rcmd != cmd and rcmd in self.RESP_ALIASES.get(cmd, ())
+            is_push = bool(rcmd) and str(rcmd).startswith("push.")
+            if (rcmd == cmd or alias) and decoded is not None \
+                    and not _resp_is_empty(decoded) and not _foreign:
+                log("[protocol] rx cmd=%s flags=0x%02x (匹配 p.c)"
+                    % (cmd, flags))
                 self._maybe_merge_cargo(decoded)
                 return decoded
-            # 推送帧(服务端主动下发): 收集而不是丢弃, 再继续等本命令的响应
+            # ③ 最后退路: 非推送的业务帧。只在**没有更准的匹配**时用,
+            #    并且记下来 —— 若之后收到了 _cok_ 对不上的帧, 说明这条是错认。
+            if rcmd and not is_push and decoded is not None \
+                    and not _resp_is_empty(decoded):
+                if last_push is None:
+                    last_push = decoded
+                    last_push_cmd = rcmd
+                    log("[!] %s 用退路认了 p.c=%s 的帧(等 _cok_ 对齐)" % (cmd, rcmd))
+                    # ⚠️ 这帧**不是**本命令的响应, 但它是服务端下发的有效信息
+                    #    (例如 world.effect.push) —— 别把它从推送队列里漏掉。
+                    try:
+                        self.pushes.append(decoded)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
+            # 推送帧(服务端主动下发): 收集, 不丢弃
             if rcmd:
                 try:
-                    decoded = self._decode_response(obj, rcmd)
-                    self.pushes.append(decoded)
-                    self._maybe_merge_cargo(decoded)
+                    pd = self._decode_response(obj, rcmd)
+                    self.pushes.append(pd)
+                    self._maybe_merge_cargo(pd)
                 except Exception:  # noqa: BLE001
                     self.pushes.append({"__cmd__": rcmd})
                 if len(self.pushes) > 300:
                     del self.pushes[:-300]
             if time.time() > deadline:
-                raise CokError("等待命令 %s 的响应超时(最后收到 cmd=%s)" % (cmd, rcmd))
+                # ⚠️⚠️ **2026-11-22 线上根因**: 以前超时时**不管这帧的 p.c 是什么**
+                #    都把它当结果返回。于是 `world.user.march` 等不到自己的响应时,
+                #    拿到的是服务端登录后主动下发的 **init 帧**(那里面根本没有
+                #    army 字段) ⇒ 读库存"成功"但结果为空 ⇒ 上层报
+                #    「没有有空闲兵的兵种(全在治疗中?), 或库存不足」
+                #    —— 报错完全指错方向(线上实录 2026-11-21 20:36)。
+                # ⇒ 只有 p.c **就是本命令**的帧才配当结果; 否则老实报超时,
+                #    让上层重发(重发这条是有效的: 服务端会丢弃新连接的首条请求)。
+                if last_push is not None and last_push_cmd == cmd:
+                    log("[!] %s 超时前只认到退路帧(p.c=%s), 返回它"
+                        % (cmd, last_push_cmd))
+                    return last_push
+                raise CokError("等待命令 %s 的响应超时(只收到 p.c=%s 的帧, 不是本命令的响应)"
+                               % (cmd, last_push_cmd or rcmd or "-"))
 
     def take_pushes(self):
         """取走并清空收到的服务端推送帧列表。
@@ -1254,6 +1902,13 @@ class CokClient(object):
         """
         if self.sock is None:
             return []
+        # ⚠️ 与 `call()` 共用同一把锁: 推送读取和业务命令抢同一条 socket,
+        #    不加锁就会出现"推送线程把业务的响应帧读走"(2026-11-21 线上根因)。
+        with self._io():
+            return self._receive_pushes_locked(wait)
+
+    def _receive_pushes_locked(self, wait=0.0):
+        """`receive_pushes()` 的实现体(调用方必须已持 `self._io_lock`)。"""
         previous_timeout = self.sock.gettimeout()
         deadline = time.monotonic() + max(0.0, float(wait or 0.0))
         received = []
@@ -1269,6 +1924,19 @@ class CokClient(object):
                     if not wait:
                         break
                     continue
+                except CokError:
+                    # ⚠️ 帧解析失败(unknown type / truncated / 连接被关闭):
+                    # 推送是"尽力而为"的旁路, **不能让单次坏帧拖死整条连接**。
+                    # 旧行为是抛给调用方 —— 调用方(daemon.connect 的 grab_init)
+                    # 一般 catch 住, 但 socket 已被坏帧污染, 后面的 login.init /
+                    # finishinit / 日常命令全部跟着"连接被服务端关闭"⇒ 表现为
+                    # "拉取背包一直卡在拉取中"(2026-11-20 服务器实测)。
+                    # 现在: drain 一下把残留冲掉, 退出循环让连接能继续用。
+                    try:
+                        self.drain()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
                 rcmd = self._resp_cmd(obj)
                 if not rcmd:
                     continue

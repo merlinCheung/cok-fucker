@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""严格照搬 cok_daemon 连接流程，强制接管连接，再扫 mallId。
+
+用法: python3 cok/tools/probes/probe_mall_scan4.py <gameUid> [start] [end] [delay]
+"""
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_C = os.path.join(HERE, "..", "..", "core")
+sys.path.insert(0, _C)
+import tempfile
+os.environ['COK_ACCOUNT_LOCK_FILE'] = os.path.join(
+    tempfile.gettempdir(), 'cok-probe-ms4-%d.lock' % os.getpid())
+
+from cok_client import CokClient, account_lock, apply_account_types, claim_connection, release_connection  # noqa: E402
+import cok_accounts as cas  # noqa: E402
+
+uid = sys.argv[1] if len(sys.argv) > 1 else "136063574002223"
+start = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+end = int(sys.argv[3]) if len(sys.argv) > 3 else 80
+DELAY = float(sys.argv[4]) if len(sys.argv) > 4 else 1.0
+
+acc = apply_account_types(dict(cas.get_account(uid)))
+cl = CokClient(timeout=20, account=acc)
+
+found = []
+
+
+def call(cmd, params=None, retries=2):
+    try:
+        r = cl.call(cmd, params, retries=retries)
+        p = r.get("__params__") or {}
+        return p
+    except Exception as e:  # noqa: BLE001
+        print("  ERR %s %s: %s" % (cmd, params, str(e)[:60]), flush=True)
+        return None
+
+
+with account_lock(timeout=10, purpose="probe", key=uid):
+    cl.connect(force=True)
+    cl.bin_handshake()
+    cl.login()
+    print("[+] 已登录 (force)", flush=True)
+
+    # 不等 init push，直接发 cmd.finishinit（首条可能被丢弃，call 会重发）
+    p = call("cmd.finishinit", retries=2)
+    if p is not None:
+        print("  cmd.finishinit OK keys=%s" % list(p.keys())[:8], flush=True)
+    else:
+        print("  cmd.finishinit 失败(忽略)", flush=True)
+
+    time.sleep(DELAY)
+
+    # 先试 mallId 125
+    p = call("mall.data", {"mallId": "125"})
+    if p is None:
+        print("  mall 125 连接中断，停止", flush=True)
+        cl.close()
+        sys.exit(1)
+    if p.get("errorCode"):
+        print("  mall 125 异常: %s" % p.get("errorCode"), flush=True)
+    else:
+        ga = p.get("goodsArray")
+        n = len(ga) if isinstance(ga, list) else 0
+        found.append((125, n, list(p.keys())[:6]))
+        print("  mall 125 存在 goods=%d keys=%s" % (n, list(p.keys())[:6]), flush=True)
+
+    time.sleep(DELAY)
+
+    for mid in range(start, end + 1):
+        if mid == 125:
+            continue
+        p = call("mall.data", {"mallId": str(mid)})
+        if p is None:
+            print("  mall %-3d 连接中断，停止扫描" % mid, flush=True)
+            break
+        if p.get("errorCode"):
+            print("  mall %-3d 不存在 (%s)" % (mid, p.get("errorCode")), flush=True)
+        else:
+            ga = p.get("goodsArray")
+            n = len(ga) if isinstance(ga, list) else 0
+            found.append((mid, n, list(p.keys())[:6]))
+            print("  mall %-3d 存在 goods=%d keys=%s" % (mid, n, list(p.keys())[:6]), flush=True)
+        time.sleep(DELAY)
+
+    print("\n=== 汇总: 共 %d 个存在的商城 ===" % len(found), flush=True)
+    for mid, n, keys in found:
+        print("  mallId=%-3d goods=%d keys=%s" % (mid, n, keys), flush=True)
+
+    cl.close()

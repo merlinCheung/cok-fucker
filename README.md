@@ -98,8 +98,20 @@ make run                       # 网页控制台
 python3 -m cok scan            # 全图扫描(独立进程, 可断点续扫)
 python3 -m cok export          # 导出 Excel
 python3 -m cok verify          # 坐标抽样复核
+python3 -m cok pull-device     # ★ 从真机一键抓取 COK 渠道账号
 python3 -m cok test            # 离线回归测试
 python3 -m cok probe <名字>     # 跑一个协议探针
+```
+
+**`pull-device`**: 手机连着电脑、开了 USB 调试 + root, 一条命令把当前登录的
+OPPO / 果盘 / 小七等所有 COK 渠道账号抽出来入到账号库(`cok/data/accounts/`)。
+不需要密码, 不会顶掉手机连接。
+
+```bash
+python3 -m cok pull-device --owner boss       # 入到 boss 用户名下
+python3 -m cok pull-device --no-save          # 只导出看看, 不入库
+python3 -m cok pull-device -p com.hcg.cok.nearme.gamecenter  # 只抓指定包
+python3 -m cok pull-device --json             # JSON 输出(给上层程序用)
 ```
 
 ### 安卓端

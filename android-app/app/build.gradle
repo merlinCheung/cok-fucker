@@ -122,7 +122,7 @@ tasks.register("preparePythonSources") {
     # all encrypted game commands after login.
     "baseActiveKey": "<baseActiveKey>",
     "packageName": "com.hcg.cok.nearme.gamecenter",
-    "appVersion": "12.06.0",
+    "appVersion": "12.10.0",
     "luaVersion": "release_12.06.0_25",
     "serverId": "2223",
     "parseRegisterId": "",

@@ -2,6 +2,30 @@ const $ = id => document.getElementById(id);
 const TOKEN = (new URLSearchParams(location.search).get('t')) || localStorage.getItem('cokToken') || '';
 if (TOKEN) localStorage.setItem('cokToken', TOKEN);
 const S = {state:null, lastEvents:0, busy:false};
+/* ----------------------------------------------------------------
+   交互体验底座(2026-11-22 第一梯队整改):
+   1) 刷新顺序护栏: 并发刷新里"旧响应"不许盖掉"新响应"。
+   2) 自适应轮询: 空闲 5s 慢轮询; 用户一操作 / 后台有在途任务时,
+      切到 ~0.7s 快追, 让"已受理"的异步结果尽快同步到页面。
+   ---------------------------------------------------------------- */
+let REFRESH_SEQ = 0;       // 每次 refresh 开始自增(领一个单调号)
+let REFRESH_APPLIED = 0;   // 已经渲染上屏的最高号 -> 旧响应直接丢弃
+let POLL_TIMER = null;     // 自适应轮询的 setTimeout 句柄
+let POLL_FAST_UNTIL = 0;   // 这个时间点之前都走快追节奏
+const POLL_SLOW_MS = 5000; // 空闲
+const POLL_FAST_MS = 700;  // 用户刚操作后的快追
+const POLL_TASK_MS = 1200; // 后台有在途任务(拉背包/启动打怪)时的节奏
+/* 点任何按钮后催一下: 进入快追窗口, 异步结果几百毫秒内就能露面。 */
+function bumpPoll(ms){ POLL_FAST_UNTIL = Date.now() + (ms||9000); }
+/* 当前该隔多久再拉一轮: 有在途任务最优先, 其次快追窗口, 否则慢轮询。 */
+function pollInterval(){
+  const st = S.state||{};
+  const taskRunning = (st.bag && st.bag.refreshing)
+    || (st.hunter_starting && st.hunter_starting.starting);
+  if(taskRunning) return POLL_TASK_MS;
+  if(Date.now() < POLL_FAST_UNTIL) return POLL_FAST_MS;
+  return POLL_SLOW_MS;
+}
 /* 平台模式: 登录用户(后端 /api/me 给)。null = 还没问到 / 单用户模式 */
 let ME = null;
 /* 事件区筛选: 默认全部, 可只看异常/警告/连接/状态 */
@@ -59,9 +83,9 @@ const SET_FIELDS = [
   ['dockAutoReward','chkDockAutoReward'],['dockAutoSend','chkDockAutoSend'],
   ['autoWelfare','chkAutoWelfare'],
   ['skyAutoReward','chkSkyAutoReward'],['skyAutoExplore','chkSkyAutoExplore'],
-  ['scoreAutoClaim','chkScoreAutoClaim'],
-  ['allianceDonate','chkAllianceDonate'],
-  ['allianceDonateTier','selAllianceTier'],
+['scoreAutoClaim','chkScoreAutoClaim'],
+['allianceDonate','chkAllianceDonate'],
+['allianceDonateTier','selAllianceTier'],
   ['allianceDonateMax','inpAllianceMax'],
   ['allianceSignIn','chkAllianceSignIn'],
   ['assistAuto','chkAssistAuto'],
@@ -121,7 +145,13 @@ function bindSettings(){
 /* ---------------- API ---------------- */
 async function api(path, body){
   const opt={headers:{'Content-Type':'application/json'}, credentials:'same-origin'};
-  if(body){ opt.method='POST'; opt.body=JSON.stringify(body); }
+  if(body){
+    opt.method='POST'; opt.body=JSON.stringify(body);
+    // 任何写操作(/api/action)一发出就进入快追窗口: 后端多是"受理即返回 +
+    // 后台慢慢做", 快追让异步结果几百毫秒内露面, 而不是干等 5 秒整轮。
+    // 纯读(/api/state)不 bump, 免得轮询自己把自己一直顶在快追。
+    if(path.indexOf('/api/state')!==0) bumpPoll();
+  }
   const sep=path.includes('?')?'&':'?';
   const url=path+(TOKEN?sep+'t='+encodeURIComponent(TOKEN):'');
   const r=await fetch(url,opt);
@@ -141,11 +171,20 @@ async function api(path, body){
 
 /* 统一按钮交互: 禁用 + spinner + 完成恢复
    异常必须被吃掉并变成可见反馈 —— 否则点了没反应, 用户只能猜 */
-async function busy(btn, label, fn){
+async function busy(btn, label, fn, settleFn){
   if(btn) btn.disabled=true;
   const old=btn?btn.innerHTML:'';
   if(btn) btn.innerHTML='<span class="spin"></span>'+esc(label||'处理中');
-  try{ return await fn(); }
+  try{
+    const r = await fn();
+    // ⚠️ 2026-11-22 第一梯队整改: 很多操作是"受理即返回 + 后台慢慢做"
+    //   (拉背包 ~45s / 启动打怪 ~20s)。以前 POST 一回按钮就复原, 可任务还
+    //   在后台跑 —— 用户看到"按钮不转了但数据没变", 以为点了没反应。
+    //   传了 settleFn 时: spinner **一直转到后台在途标志清掉**(或超时兜底),
+    //   让"进行中"绑在真实任务上, 而不是那个秒回的请求。
+    if(settleFn){ await settleBusy(settleFn); }
+    return r;
+  }
   catch(e){
     const msg=(e&&e.message)?e.message:String(e);
     toast('操作失败: '+msg,'err');
@@ -153,6 +192,23 @@ async function busy(btn, label, fn){
   }
   finally{ if(btn){ btn.disabled=false; btn.innerHTML=old; } }
 }
+/* 盯住后端在途标志, 直到任务真正落地(或超时)。期间保持快追, 让 S.state 持续更新。
+   busyFn(state) => true 表示"还在后台跑"。靠主轮询循环更新 S.state, 这里只观测。 */
+async function settleBusy(busyFn, timeoutMs){
+  const t0=Date.now(), cap=timeoutMs||75000;
+  let sawBusy=false;
+  bumpPoll(cap);                 // 撑住快追窗口, 别让轮询在等待期间退回慢速
+  while(Date.now()-t0 < cap){
+    await new Promise(res=>setTimeout(res,500));
+    let b=false; try{ b=!!busyFn(S.state||{}); }catch(e){}
+    if(b){ sawBusy=true; continue; }   // 还在忙
+    if(sawBusy) return;                // 曾经忙, 现在空了 => 落地完成
+    if(Date.now()-t0 > 2800) return;   // 一直没见忙过 => 秒完成/同步完成, 别干等
+  }
+}
+/* 两个最常见后台任务的"还在忙"判定, 给 settleFn 复用。 */
+const BUSY_BAG   = st => !!(st && st.bag && st.bag.refreshing);
+const BUSY_HUNT  = st => !!(st && st.hunter_starting && st.hunter_starting.starting);
 
 let NAMES={queue_types:{},overview_types:{},items:{},rewards:{}};
 function qtype(v){const n=NAMES.queue_types[String(v)];return n||('类型'+v);}
@@ -390,6 +446,7 @@ const TAB_META={
   dash:{title:'看板', sub:'只读监控 · 事件流'},
   ops: {title:'功能', sub:'领奖 · 加速 · 打怪 · 扫描'},
   bag: {title:'背包', sub:'login.init 实时快照 · 按账号隔离'},
+  mall:{title:'商城', sub:'mall.data 读取 + mall.buy 购买 · 每个商城独立卡片'},
 };
 /* 侧栏在窄屏是抽屉, 切页后自动收起(否则挡住内容) */
 function closeNav(){
@@ -401,7 +458,7 @@ function syncTabTop(){ /* 保留空实现: 老调用点仍在, 新布局不需�
 window.addEventListener('resize', syncTabTop);
 function switchTab(name){
   if(!TAB_META[name]) name='dash';
-  ['dash','ops','bag'].forEach(n=>{
+  ['dash','ops','bag','mall'].forEach(n=>{
     const p=$('pane'+(n[0].toUpperCase()+n.slice(1)));
     if(p) p.style.display=(n===name)?'':'none';
   });
@@ -436,6 +493,7 @@ function tabOf(id){
   const el=document.getElementById(id);
   if(el && el.closest('#paneOps')) return 'ops';
   if(el && el.closest('#paneBag')) return 'bag';
+  if(el && el.closest('#paneMall')) return 'mall';
   return 'dash';
 }
 
@@ -734,6 +792,10 @@ function renderHeader(st){
   // 内存里的 disconnected 还是 false, 但这个已经为真 —— 一起认, 免得顶灯
   // 在重启后短暂误显示成"空闲"。
   else if(st.disconnected || st.offline_hold){ cls='wait'; label='已断开 · 点「重连」恢复'; }
+  // ⚠️ 2026-11-22: 「后台轮询」被关掉 ⇒ 引擎根本不连游戏服 ⇒ 页面从头到尾
+  //    只显示「读取失败」, 看上去像坏了(线上真有一个号这样静默停摆 11 个半小时)。
+  //    ⇒ 顶灯直接说清楚是哪个原因, 别让用户猜。
+  else if(st.poll_paused){ cls='wait'; label=st.poll_paused; }
   // ⚠️ 自动打怪时账号被独占是**设计内**的(让路给打怪), 不是异常 ——
   // 所以必须排在 st.error 前面, 否则会误报"连接异常"。
   else if(st.hunter&&st.hunter.running){ cls='on'; label='自动打怪中'; }
@@ -833,6 +895,10 @@ function renderFleet(st){
       if(s){
         if(s.error) { tags+='<span class="tag bad">异常</span>'; attn++; }
         else if(s.disconnected) tags+='<span class="tag">已断开</span>';
+        // ⚠️ 2026-11-22: 轮询被暂停(后台轮询关掉/被踢退避/扫描占号)不是故障,
+        //    但**必须写出来** —— 不然用户只看到"久无响应/无罩", 完全不知道
+        //    这个号是自己把「后台轮询」关了。
+        else if(s.poll_paused) tags+='<span class="tag warn">'+esc(String(s.poll_paused).slice(0,18))+'</span>';
         else if(s.stale){ tags+='<span class="tag warn">久无响应</span>'; attn++; }
         if(s.hunting) tags+='<span class="tag good">打怪'+(s.hunt_kills?(' '+s.hunt_kills):'')+'</span>';
         if(s.has_shield) tags+='<span class="tag good">罩 '+dur(s.shield_ms)+'</span>';
@@ -874,7 +940,10 @@ function renderBanner(st){
   const key = st.account_error ? ('acc:'+st.account_error)
             : (busy ? ('busy:'+holder+':'+(mi.requests_done||0))
             : (hunting ? ''
-            : (src.indexOf('内置')>=0 ? ('builtin:'+src) : (st.error ? ('err:'+st.error) : ''))));
+            // ⚠️ 2026-11-22: 轮询被暂停(后台轮询关掉/手动断开/被踢退避)→
+            //    横幅直接说原因, 别让用户对着"读取失败"猜。
+            : (st.poll_paused ? ('paused:'+st.poll_paused)
+            : (src.indexOf('内置')>=0 ? ('builtin:'+src) : (st.error ? ('err:'+st.error) : '')))));
   if(key!==BANNER_KEY){ BANNER_KEY=key; BANNER_HIDDEN=false; }
   if(!key || BANNER_HIDDEN){ bn.className='banner'; bn.innerHTML=''; return; }
   if(st.account_error){
@@ -891,6 +960,12 @@ function renderBanner(st){
     bn.className='banner show';
     bn.innerHTML='<span class="x" id="bannerX" title="隐藏">×</span><b>账号正被占用</b> · 同账号只允许一个连接'
       +(holder?(' · 当前持有: '+esc(holder)):'')+' · 等它结束或把它停掉';
+  }else if(st.poll_paused){
+    // ⚠️ 2026-11-22: 这个号**根本没去连游戏服**(开关关了/被断开/退避中)
+    bn.className='banner show';
+    bn.innerHTML='<span class="x" id="bannerX" title="隐藏">×</span><b>后台轮询已暂停</b> · '
+      +esc(st.poll_paused)
+      +' · 在「设置」里打开「后台轮询」即可恢复(也可以点「立即刷新」手动拉一次)';
   }else if(src.indexOf('内置')>=0){
     bn.className='banner show';
     bn.innerHTML='<span class="x" id="bannerX" title="隐藏">×</span><b>当前使用内置凭据</b> · '
@@ -909,13 +984,32 @@ function renderHunt(st){
   const au=st.hunter||{};
   // 编队预设下拉: 面板已隐藏(2026-10-27 收回), 不再渲染
   // 打怪时账号连接被 AutoHunter 独占, 轮询读不到体力 → 优先用 hunter 自己读的
+  const starting=!!(au&&au.starting)||!!(st.hunter_starting&&st.hunter_starting.starting);
+  const stage=(au&&au.stage)||(st.hunter_starting&&st.hunter_starting.stage)||'启动中';
   const cur=(au&&au.running&&au.stamina!=null)?au.stamina:(h.stamina||0);
   const mx=(au&&au.running&&au.stamina_max)?au.stamina_max:(h.stamina_max||100);
-  $('staminaFill').style.width=Math.max(0,Math.min(100,cur/mx*100))+'%';
+  $('staminaFill').style.width=(starting?100:Math.max(0,Math.min(100,cur/mx*100)))+'%';
   const lv=h.lv_low||1;
   const per=(st.monster_levels||[]).find(x=>x.level===lv);
   const cost=per?per.usePower:10;
-  $('staminaTxt').textContent=h.error&&!(au&&au.running)?('读取失败'):(fmt(cur)+' / '+fmt(mx));
+  // 启动中: 明确说"正在启动(哪一步)", 别让页面显示"读取失败"或干巴巴的 0/100
+  // ⚠️ 2026-11-21: 区分三种情况 ——
+  //   * 启动中   → "启动中… <阶段>"
+  //   * 读失败   → "读取失败: <原因>"(带上原因, 别只写四个字让人干瞪眼)
+  //   * 没连接   → "未连接游戏服"(不是"读取失败" —— 没连上不是读的错)
+  // ⚠️ 2026-11-22 再加一种: **轮询被暂停**(后台轮询关掉/手动断开/被踢退避)
+  //   —— 那是"根本没去连", 跟"读了失败"完全是两回事, 必须分开说。
+  // ⚠️ 但**打怪在跑**时不显示 paused: 那时体力是猎人自己读的, 照常显示体力值。
+  const paused=(au&&au.running)?'':(st.poll_paused||'');
+  $('staminaTxt').textContent=starting
+    ? ('启动中… '+esc(stage))
+    : (paused
+        ? esc(paused)
+        : (h.error&&!(au&&au.running)
+        ? ('读取失败: '+esc(String(h.error).slice(0,60)))
+        : (h.connected===false&&h.stamina==null
+            ? esc(String(h.note||'未连接游戏服'))
+            : (fmt(cur)+' / '+fmt(mx)))));
   // 等级下拉
   const sel=$('selMonster');
   const sig=(st.monster_levels||[]).length+':'+h.max_level;
@@ -931,7 +1025,11 @@ function renderHunt(st){
   const gameOn=!!(h.status);          // autoQueue.status: 游戏队列开着
   const gameFmt=(h.format||'');
   const gameIdx=(/^\d+(;\d+)*$/.test(gameFmt))?gameFmt:'';
-  if(au.running){
+  if(starting){
+    ah.innerHTML='<span class="tag warn">启动中</span> '+esc(stage)+'…'
+      +'<br><span class="mini">打怪启动要建连、编组、抢账号锁, 一般 10-60 秒；'
+      +'若一直停在这一步, 到「日志」里看最后一次提示。</span>';
+  }else if(au.running){
     // 降级模式: 网页自己出征
     const l=au.last||{};
     ah.innerHTML='<span class="tag good">运行中</span>(网页代打) 已打 '+esc(au.kills||0)+' 只 · 体力 '+esc(au.stamina||0)+'/'+esc(au.stamina_max||100)
@@ -951,16 +1049,21 @@ function renderHunt(st){
   renderSquadProgress(au);
   // 按钮状态: 开了就变「已开启」并禁用, 没开时「停止」置灰
   const bStart=$('btnAutoStart'), bStop=$('btnAutoStop');
-  const running=gameOn||!!(au&&au.running);
+  // ⚠️ 2026-11-22 交互修复: 把**启动中**也算进"占用态"。
+  //   打怪启动要 12~20 秒(建连/开号/喝药), 这段 au.running 还是 false ——
+  //   只看 running ⇒ 启动期里"开始打怪"不置灰(还能再点一次)、"停止"不高亮,
+  //   用户以为"点了没反应"。starting 期间: 开始按钮锁住并显示"启动中…",
+  //   停止按钮**可点**(允许取消启动, 对应后端 RC-19/RC-25 的取消路径)。
+  const occupied=gameOn||!!(au&&au.running)||starting;
   if(bStart){
-    bStart.disabled=running;
-    bStart.textContent=running?'已开启':'开始打怪';
-    bStart.classList.toggle('primary', !running);
+    bStart.disabled=occupied;
+    bStart.textContent=starting?'启动中…':(occupied?'已开启':'开始打怪');
+    bStart.classList.toggle('primary', !occupied);
   }
-  if(bStop) bStop.disabled=!running;
+  if(bStop) bStop.disabled=!occupied;
   // 提示(不再有周卡面板, 只在运行时提示会占账号)
   const warn=$('huntWarn');
-  if(running){
+  if(occupied){
     warn.style.display='';
     warn.innerHTML=au&&au.running
       ? '网页代打正在占用账号连接，<b>网页轮询已自动暂停</b>，App 也会被顶下线。'
@@ -1252,7 +1355,12 @@ function renderShield(st){
   const now=Date.now();
   const left=Math.max(0,end-now);
   const untilTxt=end?(' · 到期 '+ts(end)):'';
-  $('shieldHint').innerHTML='当前状态: '+(left>0?('<span class="tag good">罩中 · 还剩 '+dur(left)+'</span>'):'<span class="tag">当前无罩</span>')
+  // ⚠️ 没连上游戏服时**不能说"当前无罩"** —— 那是在骗用户:
+  //   实际是"没连上, 读不到罩的状态"。账号被按住离线时同理。
+  const offTxt=st.offline_hold
+    ? '<span class="tag warn">账号已断开(手动) · 点「重连」恢复</span>'
+    : (st.connected===false?'<span class="tag warn">未连接游戏服 · 读不到罩状态</span>':'');
+  $('shieldHint').innerHTML='当前状态: '+(offTxt||(left>0?('<span class="tag good">罩中 · 还剩 '+dur(left)+'</span>'):'<span class="tag">当前无罩</span>'))
     +untilTxt+' · 自动开罩 '+(sh.autoshield?'<span class="tag good">开</span>':'<span class="tag">关</span>')
     // 推送监听心跳: 被攻击的响应速度就靠它(没有它推送要等下一轮轮询才被发现)
     +(sh.autoshield?(' · 推送监听 '+(sh.watch_interval||20)+'s'
@@ -1516,170 +1624,236 @@ const sum=$('sumScore');
 if(sum) sum.textContent=sc.ok?('积分 '+(sc.monthIntegral!=null?sc.monthIntegral:'-')+' · 可领 '+(sc.claimable||0)):'';
 
 /* 积分商城自动购买配置渲染 */
-function renderScoreBuy(st){
-  const sc=st.score||{};
-  const box=$('scoreBuyList');
-  const hint=$('scoreBuyHint');
-  const chk=$('chkScoreAutoBuy');
+function intVal(v){
+  try{ return v==null?0:parseInt(v,10)||0;}catch(e){ return 0; }
+}
+
+/* ---------------- 商城(独立 Tab): 每个商城一个卡片，支持实时购买 + 定时购买 ---------------- */
+function renderMall(st){
+  const mall=st.mall||{};
+  const box=$('mallCards');
+  const hint=$('mallHint');
+  const sum=$('sumMall');
   if(!box) return;
 
-  // 自动购买总开关
-  if(chk){
-    chk.checked = !!sc.autoBuy;
-    chk.onchange=async()=>{
-      const items = (window.__scoreBuyItems||[]).map(it=>({
-        targetId: it.targetId, name: it.name, period: it.period,
-        maxPrice: it.maxPrice, num: it.num, forceBuy: it.forceBuy, enabled: it.enabled
-      }));
-      const r=await api('/api/action',{action:'score',op:'set-auto-buy',enabled:chk.checked,items:items});
-      if(r.ok===false){
-        setRes('resScoreBuy','保存失败: '+(r.errorText||r.error||''),'err'); toast('自动购买保存失败','err');
-      }else{
-        toast('自动购买'+(chk.checked?'开启':'关闭'),'ok');
-        await refresh(true);
-      }
-    };
-  }
+  const states=mall.states||{};
+  const auto=mall.auto||{};
+  const malls=mall.malls||cok_mall_meta();
+  const lastNote=mall.last_note||'';
+  const lastAt=mall.last_at||0;
 
-  const goods=sc.buyable||[];
-  const monthIntegral=sc.buyableMonthIntegral!=null?sc.buyableMonthIntegral:'-';
   if(hint){
-    hint.textContent = goods.length
-      ? ('可用积分 '+monthIntegral+' · 商品 '+goods.length+' 个 · 自动购买='+(sc.autoBuy?'开':'关'))
-      : (sc.buyableError?('读取商品失败: '+esc(sc.buyableError)):'点「刷新商品」加载可购买列表');
+    const n=Object.keys(states).length;
+    hint.textContent = n
+      ? ('已加载 '+n+' 个商城 · 自动购买最后: '+(lastNote?lastNote:'-')+(lastAt?' · '+ago(lastAt/1000):''))
+      : '点「刷新所有商城」加载商城列表';
+  }
+  if(sum){
+    sum.textContent = n?('商城 '+n+' 个'):'-';
   }
 
-  if(goods.length===0){
-    box.innerHTML='<div class="empty">没有可购买商品</div>';
+  // 商城卡片列表
+  const mallIds=Object.keys(malls);
+  if(mallIds.length===0){
+    box.innerHTML='<div class="empty">没有可用商城</div>';
     return;
   }
 
-  const autoItems = (sc.autoBuyItems||[]).reduce((m,it)=>{ m[it.targetId]=it; return m; }, {});
+  // ⚠️ 2026-11-22 焦点保护: 这张卡带 number 输入框(最大价格/数量)和下拉,
+  //   而主轮询加速到 0.7s 后会频繁重绘。两条守卫:
+  //   1) 服务端数据(商城状态 + 自动购买配置)没变 => 整块跳过, 不重建 DOM;
+  //   2) 用户正在这张卡里输入/选择 => 也跳过(哪怕数据变了), 等焦点离开再重建,
+  //      免得打断输入 / 把展开的下拉合上。
+  const mallSig=JSON.stringify([states, auto, mallIds]);
+  const editingMall=box.contains(document.activeElement);
+  if(editingMall) return;                 // 正在编辑: 保焦点, 下次(焦点离开)再重建
+  if(box.dataset.sig===mallSig) return;   // 数据没变: 不重建
+  box.dataset.sig=mallSig;
 
-  box.innerHTML='<table class="sqtable"><thead><tr>'
-    +'<th style="width:26px"><input type="checkbox" id="selAllBuy" title="全选"></th>'
-    +'<th>商品</th><th class="mini">价格</th><th class="mini">已买/上限</th>'
-    +'<th class="mini">周期</th><th class="mini">最大价格</th><th class="mini">数量</th>'
-    +'<th class="mini">启用</th><th>操作</th></tr></thead><tbody>'
-    +goods.map(g=>{
-      const it=autoItems[g.targetId]||{};
-      const enabled=!!it.enabled;
-      const already=intVal(g.alreadyBuyTimes), limit=intVal(g.buyTimes);
-      const limitText = limit?(`${already}/${limit}`):('-/-');
-      const canBuy = !limit || already<limit;
-      const periodSel = `
-        <select class="buyPeriod" data-tid="${esc(g.targetId)}">
-          <option value="daily"${it.period==='daily'?'selected':''}>每天</option>
-          <option value="weekly"${it.period==='weekly'?'selected':''}>每周</option>
-          <option value="monthly"${it.period==='monthly'?'selected':''}>每月</option>
-        </select>`;
-      const maxPriceInp = `
-        <input type="number" class="buyMaxPrice" data-tid="${esc(g.targetId)}"
-               value="${it.maxPrice!=null?it.maxPrice:''}" placeholder="无上限">`;
-      const numInp = `
-        <input type="number" class="buyNum" data-tid="${esc(g.targetId)}"
-               value="${it.num!=null?it.num:1}" min="1">`;
-      const enabledChk = `
-        <label style="margin:0"><input type="checkbox" class="buyEnabled" data-tid="${esc(g.targetId)}"${enabled?'checked':''}></label>`;
-      const buyBtn = canBuy
-        ? `<button class="buyOne" data-tid="${esc(g.targetId)}" data-itemid="${esc(g.itemId||'')}" data-name="${esc(g.name||'')}" data-price="${esc(String(g.price||''))}">购买</button>`
-        : '<span class="tag">已达上限</span>';
-      return '<tr>'
-        +'<td style="width:26px"><input type="checkbox" class="buyRow" data-tid="'+esc(g.targetId)+'"></td>'
-        +'<td>'+esc(g.name||g.itemId||'-')+' <span class="mini">'+esc(g.targetId||'')+'</span></td>'
-        +'<td class="mini">'+esc(String(g.price||'-'))+' 积分</td>'
-        +'<td class="mini">'+esc(limitText)+'</td>'
-        +'<td class="mini">'+periodSel+'</td>'
-        +'<td class="mini">'+maxPriceInp+'</td>'
-        +'<td class="mini">'+numInp+'</td>'
-        +'<td class="mini">'+enabledChk+'</td>'
-        +'<td>'+buyBtn+'</td>'
-        +'</tr>';
-    }).join('')
-    +'</tbody></table>';
+  box.innerHTML=mallIds.map(mid=>{
+    const stt=states[mid]||{};
+    const goods=stt.goods||[];
+    const autoItems=(auto[mid]||[]).reduce((m,it)=>{m[it.targetId]=it;return m;},{});
+    const meta=malls[mid]||{name:'商城'+mid,desc:'mallId '+mid};
+    const err=stt.error||stt.errorCode;
+    const enabledCount=(auto[mid]||[]).filter(it=>it.enabled).length;
 
-  // 全选/反选
-  const selAll=$('selAllBuy');
-  if(selAll){
-    selAll.onchange=()=>{
-      const checked=selAll.checked;
-      box.querySelectorAll('.buyRow').forEach(cb=>cb.checked=checked);
-    };
-  }
+    // 月度/周期汇总字段(不同商城字段不同)
+    const extra=[];
+    if(stt.monthIntegral!=null) extra.push('积分 '+stt.monthIntegral);
+    if(stt.curStar!=null) extra.push('星级 '+stt.curStar);
+    if(stt.refreshTime) extra.push('刷新 '+ts(stt.refreshTime));
+    if(stt.resetTime) extra.push('重置 '+ts(stt.resetTime));
 
-  // 单个商品购买按钮
-  box.querySelectorAll('.buyOne').forEach(btn=>{
+    return '<div class="card" id="cardMall'+mid+'">'
+      +'<div class="hd"><div class="hd-t"><h2>'+esc(meta.name)+'</h2><span class="sub">'+esc(meta.desc)+' · '+esc((extra.join(' · '))||'-')+'</span></div>'
+      +'<div class="hdTools">'
+      +'<button class="mallRefresh" data-mid="'+esc(mid)+'">刷新</button>'
+      +'<label style="margin-left:auto"><input type="checkbox" class="mallAutoToggle" data-mid="'+esc(mid)+'"'+(auto[mid]&&auto[mid].some(it=>it.enabled)?' checked':'')+'> 自动购买</label>'
+      +'</div></div>'
+      +'<div class="mallBody" id="mallBody'+mid+'">'
+      +(err?'<div class="empty">读取失败: '+esc(err)+'</div>':(goods.length?'<table class="sqtable"><thead><tr>'
+        +'<th style="width:26px"><input type="checkbox" class="mallSelAll" data-mid="'+esc(mid)+'" title="全选"></th>'
+        +'<th>商品</th><th class="mini">价格</th><th class="mini">已买/上限</th>'
+        +'<th class="mini">周期</th><th class="mini">最大价格</th><th class="mini">数量</th>'
+        +'<th class="mini">启用</th><th>操作</th></tr></thead><tbody>'
+        +goods.map(g=>{
+          const it=autoItems[g.targetId]||{};
+          const enabled=!!it.enabled;
+          const already=intVal(g.alreadyBuyTimes), limit=intVal(g.buyTimes);
+          const limitText = limit?(`${already}/${limit}`):('-/-');
+          const canBuy = !limit || already<limit;
+          const periodSel = `
+            <select class="mallPeriod" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'">
+              <option value="daily"'+(it.period==='daily'?'selected':'')+'>每天</option>
+              <option value="weekly"'+(it.period==='weekly'?'selected':'')+'>每周</option>
+              <option value="monthly"'+(it.period==='monthly'?'selected':'')+'>每月</option>
+            </select>`;
+          const maxPriceInp = `
+            <input type="number" class="mallMaxPrice" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'"
+                   value="'+(it.maxPrice!=null?it.maxPrice:'')+'" placeholder="无上限">`;
+          const numInp = `
+            <input type="number" class="mallNum" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'"
+                   value="'+(it.num!=null?it.num:1)+'" min="1">`;
+          const enabledChk = `
+            <label style="margin:0"><input type="checkbox" class="mallEnabled" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'"'+(enabled?'checked':'')+'></label>`;
+          const buyBtn = canBuy
+            ? '<button class="mallBuyOne" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'" data-itemid="'+esc(g.itemId||'')+'" data-name="'+esc(g.name||'')+'" data-price="'+esc(String(g.price||''))+'">购买</button>'
+            : '<span class="tag">已达上限</span>';
+          return '<tr>'
+            +'<td style="width:26px"><input type="checkbox" class="mallRow" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'"></td>'
+            +'<td>'+esc(g.name||g.itemId||'-')+' <span class="mini">'+esc(g.targetId||'')+'</span></td>'
+            +'<td class="mini">'+esc(String(g.price||'-'))+'</td>'
+            +'<td class="mini">'+esc(limitText)+'</td>'
+            +'<td class="mini">'+periodSel+'</td>'
+            +'<td class="mini">'+maxPriceInp+'</td>'
+            +'<td class="mini">'+numInp+'</td>'
+            +'<td class="mini">'+enabledChk+'</td>'
+            +'<td>'+buyBtn+'</td>'
+            +'</tr>';
+        }).join('')
+        +'</tbody></table>':'<div class="empty">没有商品</div>'))
+  }).join('');
+
+  // 绑定事件
+  box.querySelectorAll('.mallRefresh').forEach(btn=>{
     btn.onclick=async()=>{
-      await buyOne(btn.dataset.tid, btn.dataset.itemid, btn.dataset.name, btn.dataset.price);
+      const mid=btn.dataset.mid;
+      await busy(btn,'刷新中…',async()=>{
+        const r=await api('/api/action',{action:'mall',op:'list-malls'});
+        if(r.ok===false){
+          setRes('resMall','刷新失败: '+(r.errorText||r.errorCode||r.error||''),'err'); toast('刷新商城失败','err');
+        }else{
+          toast('已加载 '+Object.keys(r.malls||{}).length+' 个商城','ok');
+        }
+        await refresh(true);
+      });
     };
   });
 
-  // 参数变更时自动保存
-  box.querySelectorAll('.buyPeriod,.buyMaxPrice,.buyNum,.buyEnabled,.buyRow').forEach(el=>{
+  box.querySelectorAll('.mallBuyOne').forEach(btn=>{
+    btn.onclick=async()=>{
+      const mid=btn.dataset.mid, tid=btn.dataset.tid;
+      await buyMallOne(mid, tid, btn.dataset.name, btn.dataset.price);
+    };
+  });
+
+  // 自动购买总开关
+  box.querySelectorAll('.mallAutoToggle').forEach(chk=>{
+    chk.onchange=async()=>{
+      const mid=chk.dataset.mid;
+      const items=(auto[mid]||[]).map(it=>({
+        targetId: it.targetId, name: it.name, period: it.period,
+        maxPrice: it.maxPrice, num: it.num, forceBuy: it.forceBuy, enabled: it.enabled
+      }));
+      const r=await api('/api/action',{action:'mall',op:'set-mall-auto-buy',config:{[mid]:items}});
+      if(r.ok===false){
+        setRes('resMall','保存失败: '+(r.errorText||r.error||''),'err'); toast('自动购买保存失败','err');
+      }else{
+        toast('商城 '+mid+' 自动购买'+(chk.checked?'开启':'关闭'),'ok');
+        await refresh(true);
+      }
+    };
+  });
+
+  // 参数变更自动保存
+  box.querySelectorAll('.mallPeriod,.mallMaxPrice,.mallNum,.mallEnabled,.mallRow,.mallSelAll').forEach(el=>{
     el.onchange=async()=>{
-      await saveBuyItems();
+      await saveMallAutoItems();
     };
   });
 }
 
-function intVal(v){
-  try{ return v==null?0:parseInt(v,10)||0; }catch(e){ return 0; }
+function cok_mall_meta(){
+  // 从页面数据或默认表返回商城元数据
+  const st=S.state;
+  return (st&&st.mall&&st.mall.malls)||{
+    '15':{name:'道具商城',desc:'mallId 15 · 206 商品'},
+    '125':{name:'积分商城',desc:'积分好礼 · mallId 125'},
+    '128':{name:'联盟商店',desc:'联盟积分商品 · mallId 128'},
+    '132':{name:'刷新商店',desc:'带刷新时间 · mallId 132'},
+    '139':{name:'分页商店',desc:'分页商品 · mallId 139'},
+    '145':{name:'积分商店',desc:'score 货币 · mallId 145'},
+    '146':{name:'商店146',desc:'mallId 146'},
+    '147':{name:'商店147',desc:'带刷新 · mallId 147'},
+    '148':{name:'商店148',desc:'带刷新 · mallId 148'},
+  };
 }
 
-async function saveBuyItems(){
-  const chk=$('chkScoreAutoBuy');
-  const items=[];
-  document.querySelectorAll('#scoreBuyList .buyRow').forEach(cb=>{
-    const tid=cb.dataset.tid;
-    const row=cb.closest('tr');
-    if(!row) return;
-    const periodSel=row.querySelector('.buyPeriod');
-    const maxPriceInp=row.querySelector('.buyMaxPrice');
-    const numInp=row.querySelector('.buyNum');
-    const enabledChk=row.querySelector('.buyEnabled');
-    items.push({
-      targetId: tid,
-      name: (row.dataset.name||''),
-      period: periodSel?periodSel.value:'daily',
-      maxPrice: maxPriceInp? (maxPriceInp.value===''?null:parseFloat(maxPriceInp.value)) : null,
-      num: numInp? parseInt(numInp.value||'1',10) : 1,
-      forceBuy: 0,
-      enabled: enabledChk? enabledChk.checked : false
+async function saveMallAutoItems(){
+  const config={};
+  document.querySelectorAll('#mallCards .mallBody').forEach(body=>{
+    const mid=body.closest('.card').querySelector('.mallAutoToggle')?.dataset.mid;
+    if(!mid) return;
+    const items=[];
+    body.querySelectorAll('.mallRow').forEach(cb=>{
+      const tid=cb.dataset.tid;
+      const row=cb.closest('tr');
+      if(!row) return;
+      const periodSel=row.querySelector('.mallPeriod');
+      const maxPriceInp=row.querySelector('.mallMaxPrice');
+      const numInp=row.querySelector('.mallNum');
+      const enabledChk=row.querySelector('.mallEnabled');
+      items.push({
+        targetId: tid,
+        name: (row.dataset.name||''),
+        period: periodSel?periodSel.value:'daily',
+        maxPrice: maxPriceInp?(maxPriceInp.value===''?null:parseFloat(maxPriceInp.value)):null,
+        num: numInp?parseInt(numInp.value||'1',10):1,
+        forceBuy: 0,
+        enabled: enabledChk?enabledChk.checked:false
+      });
     });
+    config[mid]=items;
   });
-  window.__scoreBuyItems=items;
-  const r=await api('/api/action',{action:'score',op:'set-auto-buy',enabled:!!chk.checked,items:items});
+  const r=await api('/api/action',{action:'mall',op:'set-mall-auto-buy',config:config});
   if(r.ok===false){
-    setRes('resScoreBuy','保存失败: '+(r.errorText||r.error||''),'err'); toast('自动购买配置保存失败','err');
+    setRes('resMall','保存失败: '+(r.errorText||r.error||''),'err'); toast('商城自动购买配置保存失败','err');
   }else{
-    toast('自动购买配置已保存','ok');
+    toast('商城自动购买配置已保存','ok');
   }
 }
 
-async function buyOne(targetId, itemId, name, price){
-  const r=await api('/api/action',{action:'score',op:'buy',targetId:targetId,num:1,forceBuy:0});
+async function buyMallOne(mallId, targetId, name, price){
+  const r=await api('/api/action',{action:'mall',op:'buy-mall',mallId:mallId,targetId:targetId,num:1,forceBuy:0});
   if(r.ok===false){
     const why=r.errorText||r.errorCode||r.error||'未知错误';
-    setRes('resScoreBuy','购买失败: '+esc(why),'err'); toast('购买 '+esc(name||targetId)+' 失败: '+why,'err');
+    setRes('resMall','购买失败: '+esc(why),'err'); toast('购买 '+esc(name||targetId)+' 失败: '+why,'err');
   }else{
-    const cost=r.currObj?('花费 '+r.currObj.costNum+' 积分'):'';
+    const cost=r.currObj?('花费 '+r.currObj.costNum):'';
     const got=r.goodsObj?('获得 '+r.goodsObj.itemId+' ×'+(r.goodsObj.addNum||r.goodsObj.num||r.goodsObj.count||'')):'';
-    setRes('resScoreBuy','已购买 '+esc(name||targetId)+' · '+cost+' · '+got,'ok'); toast('购买 '+esc(name||targetId)+' 成功','ok');
+    setRes('resMall','已购买 '+esc(name||targetId)+' · '+cost+' · '+got,'ok'); toast('购买 '+esc(name||targetId)+' 成功','ok');
   }
   await refresh(true);
 }
 
-$('btnScoreBuyRefresh').onclick=async()=>{
-  await busy($('btnScoreBuyRefresh'),'读取中…',async()=>{
-    const r=await api('/api/action',{action:'score',op:'list-buy'});
+$('btnMallRefreshAll').onclick=async()=>{
+  await busy($('btnMallRefreshAll'),'读取中…',async()=>{
+    const r=await api('/api/action',{action:'mall',op:'list-malls'});
     if(r.ok===false){
-      setRes('resScoreBuy','读取失败: '+(r.errorText||r.errorCode||r.error||''),'err'); toast('读取商品失败','err');
+      setRes('resMall','读取失败: '+(r.errorText||r.errorCode||r.error||''),'err'); toast('读取商城失败','err');
     }else{
-      window.__scoreBuyItems = (r.items||[]).map(it=>({
-        targetId: it.targetId, name: it.name, period: it.period,
-        maxPrice: it.maxPrice, num: it.num, forceBuy: it.forceBuy, enabled: it.enabled
-      }));
-      toast('已加载 '+r.goods.length+' 个商品','ok');
+      toast('已加载 '+Object.keys(r.malls||{}).length+' 个商城','ok');
     }
     await refresh(true);
   });
@@ -1963,6 +2137,7 @@ function renderEvents(st){
 
 /* ---------------- 主刷新 ---------------- */
 async function refresh(silent){
+  const myseq = ++REFRESH_SEQ;   // 顺序护栏: 领号, 旧响应回来晚了就丢
   let st=null;
   try{ st=await api('/api/state'); }
   catch(e){
@@ -1973,9 +2148,14 @@ async function refresh(silent){
   }
   if(!st) return null;
   if(st.error==='unauthorized'){ $('connText').textContent='token 无效'; return null; }
+  // ⚠️ 顺序护栏: 如果在本次请求在途期间, 有**更新的一轮**已经渲染上屏了,
+  //    那这次是"迟到的旧数据" —— 渲染它只会把页面跳回旧状态("刷出来又跳回去")。
+  //    直接丢弃渲染, 但仍把数据交回调用方(追刷循环要靠它判断连上没有)。
+  if(myseq < REFRESH_APPLIED) return st;
+  REFRESH_APPLIED = myseq;
   S.state=st;
   renderHeader(st); renderAccounts(st); renderFleet(st); renderCardsStable(st); renderTaskStats(st); renderQueues(st); renderItems(st);
-  renderBag(st); renderShield(st); renderEvents(st); renderHunt(st); renderDock(st); renderSky(st); renderWelfare(st); renderScore(st); renderScoreBuy(st); renderAlliance(st); renderAssist(st);
+  renderBag(st); renderShield(st); renderEvents(st); renderHunt(st); renderDock(st); renderSky(st); renderWelfare(st); renderScore(st); renderMall(st); renderAlliance(st); renderAssist(st);
   renderStaminaItems(st.stamina_items);
   renderOverview(st); renderSummaries(st); renderScan(st);
   if(!silent) $('sLast').title='页面读取时间';
@@ -2026,7 +2206,17 @@ async function switchAccount(key, label){
   const dot=$('connDot'), txt=$('connText');
   if(dot){ dot.className='dot wait'; txt.textContent='切换账号中…'; }
   const r=await api('/api/action',{action:'account-switch',key});
-  toast(r.ok?('已切到 '+(label||r.label||key)):(r.error||'切换失败'), r.ok?'ok':'err');
+  // ⚠️ 2026-11-23 账号隔离: 切号**不会**把打怪带到新号 —— 旧号的打怪留在
+  //    旧号自己身上继续跑(后台托管)。这里要说清楚, 免得用户以为"打怪丢了"
+  //    或者"它跑到新号上去了"(之前就是后者: 切号即自动开打, 串号)。
+  const bg=r.background_hunt||'';
+  let msg='已切到 '+(label||r.label||key);
+  if(r.ok && bg){
+    const bl=((S.state&&S.state.accounts&&S.state.accounts.list)||[])
+      .find(x=>x.key===bg);
+    msg+=' · '+(bl&&bl.label?bl.label:bg)+' 的自动打怪仍在后台运行(本号未开启)';
+  }
+  toast(r.ok?msg:(r.error||'切换失败'), r.ok?'ok':'err');
   ACCT_SIG='';           // 强制下一次重建下拉(selected 会变)
   ARMY_LOADED=false;     // 库存是每个号自己的 -> 切号后要重读
   // 后端已在切换时催目标引擎同步一次; 这里短时追刷, 连上就停
@@ -2327,8 +2517,7 @@ $('btnSlots').onclick=async()=>{
     const ok=r&&r.ok!==false;
     setRes('resShield', ok?(r.note||'背包拉取中…'):('拉背包失败: '+(r.error||'')), ok?'ok':'err');
     toast(ok?'已发起拉取, 完成后列表自动更新':'拉背包失败', ok?'ok':'err');
-    setTimeout(()=>refresh(true), 3000);
-  });
+  }, BUSY_BAG);   // spinner 转到后台 login.init 真正落地(不再盲等 3 秒)
 };
 if($('btnBagRefresh')) $('btnBagRefresh').onclick=async()=>{
   await busy($('btnBagRefresh'),'拉背包中(约 45 秒)…',async()=>{
@@ -2336,8 +2525,7 @@ if($('btnBagRefresh')) $('btnBagRefresh').onclick=async()=>{
     const ok=r&&r.ok!==false;
     setRes('resBag', ok?(r.note||'背包拉取中…'):('拉背包失败: '+(r.error||'')), ok?'ok':'err');
     toast(ok?'已发起拉取, 完成后自动更新(约 45 秒)':'拉背包失败', ok?'ok':'err');
-    setTimeout(()=>refresh(true), 3000);
-  });
+  }, BUSY_BAG);
 };
 $('btnDockReward').onclick=async()=>{
   await busy($('btnDockReward'),'领取中…',async()=>{
@@ -2749,8 +2937,10 @@ $('btnAutoStart').onclick=async()=>{
     const ok=!!r.ok;
     setRes('resHunt', ok?(r.note||'已开始打怪'):('启动失败: '+(r.note||r.error||'')), ok?'ok':'err');
     toast(ok?(r.note||'已开始打怪'):(r.note||r.error||'启动失败'), ok?'ok':'err');
-    await refresh(true);
-  });
+  }, BUSY_HUNT);   // spinner 转到后台"启动中"真正结束(建连/开号/喝药都要时间)
+  // busy() 的 finally 会把按钮复位成"可点"; 这里在复位后再派生一次状态,
+  // 让"开始打怪"保持置灰(运行中/启动中)、"停止"保持可点 —— 有最后发言权。
+  if(S.state) renderHunt(S.state);
 };
 /* 体力药水: 同步背包里的道具实例(login.init 实时背包)。
    2026-11-17 服务器实测: login.init 就能直接拿到体力药水的实例 uuid + 数量,
@@ -2772,9 +2962,7 @@ $('btnStaminaSync').onclick=async()=>{
     const ok=!!(r&&r.ok!==false);
     setRes('resHunt', ok?(r.note||'背包拉取中, 完成后自动更新'):(('同步失败: '+(r.error||'未知'))), ok?'ok':'err');
     toast(ok?'已发起拉取, 约 45 秒后自动更新':'同步失败', ok?'ok':'err');
-    // 拉取是后台任务: 3 秒后刷新一次页面状态(完成时也会有事件推送)
-    setTimeout(()=>refresh(true), 3000);
-  });
+  }, BUSY_BAG);   // spinner 转到后台 login.init 真正落地(体力药水实例也在这份快照里)
 };
 /* 编队预设: 切编队 / 从游戏里读设置(读到的直接存进当前编队) */
 $('selSquadPreset').onchange=async()=>{
@@ -2853,6 +3041,7 @@ $('btnAutoStop').onclick=async()=>{
     toast(ok?(r.note||'已停止'):'停止失败', ok?'ok':'err');
     await refresh(true);
   });
+  if(S.state) renderHunt(S.state);
 };
 
 /* 玩家坐标查询 */
@@ -3079,16 +3268,23 @@ $('btnScanAll').onclick=async()=>{
       toast('启动失败: '+msg,'err');
       setRes('resLocate','启动失败: '+msg,'err');
     }
-    setTimeout(loadScanHistory,1500);
+    await refresh(true);   // 后端现在"启动即报 running"(锁持有者信号), 立即拉一轮
   });
+  // ⚠️ busy() 的 finally 会把按钮复位成"可点" —— 对"运行中要保持置灰"的按钮是错的。
+  //   这里在复位之后再跑一次状态派生渲染, 让它有**最后发言权**:
+  //   扫描在跑 ⇒ "一键重扫"置灰显示"扫描中…"、"停止"高亮可点。
+  if(S.state) renderScan(S.state);
+  setTimeout(loadScanHistory,1500);
 };
 $('btnScanStop').onclick=async()=>{
   await busy($('btnScanStop'),'停止中…',async()=>{
     const r=await api('/api/scan/stop',{});
     if(r&&r.ok){ toast(r.note||'已停止','ok'); setRes('resLocate',r.note||'已停止','ok'); }
     else{ toast('停止失败: '+((r&&r.error)||'未知'),'err'); }
-    setTimeout(loadScanHistory,1200);
+    await refresh(true);
   });
+  if(S.state) renderScan(S.state);
+  setTimeout(loadScanHistory,1200);
 };
 
 /* ---------------- 事件区工具条 ---------------- */
@@ -3254,8 +3450,21 @@ $('banner').addEventListener('click',(e)=>{
   // 主轮询拉的是 /api/state(单账号 ~200KB)。页面在后台/最小化时没人看,
   // 还每 5s 拉一次纯属浪费带宽(10 人挂着 = 每秒几百 KB)。所以**不可见时跳过**,
   // 切回前台立刻补一轮 —— 回来不至于看到一屏旧数据。
-  setInterval(()=>{ if(!document.hidden) refresh(true); },5000);
-  document.addEventListener('visibilitychange',()=>{ if(!document.hidden) refresh(true); });
+  // ⚠️ 2026-11-22: 改成**自适应**自重排循环(见顶部 pollInterval):
+  //   空闲 5s; 刚操作完 / 后台有在途任务时 0.7~1.2s 快追, 让"已受理"的
+  //   异步结果几百毫秒内就同步到页面, 而不是干等下一个 5 秒整轮。
+  async function pollLoop(){
+    if(!document.hidden){ try{ await refresh(true); }catch(e){} }
+    POLL_TIMER=setTimeout(pollLoop, document.hidden?POLL_SLOW_MS:pollInterval());
+  }
+  POLL_TIMER=setTimeout(pollLoop, pollInterval());
+  document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden){
+      bumpPoll(2000);           // 回到前台: 先快追补一轮, 别盯着一屏旧数据
+      clearTimeout(POLL_TIMER);
+      POLL_TIMER=setTimeout(pollLoop, 0);
+    }
+  });
   // 巨型狮鹫集结: 独立定时拉(不塞进主轮询, 免得拖慢刷新)
   scheduleRally();
   // 扫描历史每 30 秒刷一次(扫描进行中时进度靠 state, 这里只刷历史)

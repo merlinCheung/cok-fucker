@@ -1,0 +1,26 @@
+#!/usr/bin/expect -f
+set timeout 120
+set host "merlin.xhaier.cn"
+set port 10022
+set user "merlin"
+set pass "080809"
+
+set deploy_dir "~/cok-deploy"
+set bak_dir "$deploy_dir/_bak_manual_[exec date +%Y%m%d_%H%M%S]"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect "password:" { send "$pass\r" }
+
+# 进入部署目录
+expect "*$" { send "cd $deploy_dir\r" }
+expect "*$" { send "pwd\r" }
+
+# 创建备份目录
+expect "*$" { send "mkdir -p $bak_dir\r" }
+expect "*$" { send "cp -r cok $bak_dir/\r" }
+expect "*$" { send "echo '备份完成: $bak_dir'\r" }
+
+# 检查当前文件是否存在
+expect "*$" { send "ls -la cok/core/cok_engine.py cok/core/cok_scoremall.py cok/resources/cok_webui.html cok/resources/cok_webui.js\r" }
+
+expect eof

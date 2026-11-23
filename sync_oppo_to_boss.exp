@@ -1,0 +1,55 @@
+#!/usr/bin/expect -f
+# 上传 OPPO 账号凭据 + 同步脚本到服务器并执行
+set timeout 120
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+set remote_dir "/tmp/cok-deploy-upload"
+
+# 1. 上传手机读出来的 XML 副本 + 同步脚本
+spawn scp -P $port -o StrictHostKeyChecking=no \
+    /tmp/cocos_oppo.xml /tmp/oppo_sdk.xml /tmp/cok_srv_sync_oppo.py \
+    $user@$host:$remote_dir/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    eof { }
+}
+
+# 2. 进服务器跑同步
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+
+send "python3 $remote_dir/cok_srv_sync_oppo.py\r"
+expect {
+    -re "OK saved:" { puts "\n===SYNC_OK==="; exp_continue }
+    -re "root@.*# " { }
+    timeout { puts "同步脚本超时"; exit 2 }
+}
+
+# 3. 验证 boss 下账号列表(单引号包 heredoc,避免 expect 解析方括号)
+send "python3 - <<'PYEOF'\r"
+expect -re "root@.*# "
+send "import sys; sys.path.insert(0, '/root/cok-deploy/cok/core')\r"
+expect -re "root@.*# "
+send "import cok_accounts, cok_platform; cok_platform.init()\r"
+expect -re "root@.*# "
+send "boss = cok_platform.user_get('boss')['uid']\r"
+expect -re "root@.*# "
+send "accs = [a for a in cok_accounts.list_accounts(owner=boss) if a.get('gameUid')]\r"
+expect -re "root@.*# "
+send "print('BOSS_ACCS', len(accs))\r"
+expect -re "root@.*# "
+send "for a in accs: print(' ', a.get('gameUid'), '|', a.get('roleName'), '|', a.get('label'))\r"
+expect -re "root@.*# "
+send "PYEOF\r"
+expect -re "root@.*# "
+
+send "exit\r"
+expect eof

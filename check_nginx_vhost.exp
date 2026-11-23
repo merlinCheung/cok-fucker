@@ -1,0 +1,26 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+
+# 查看 nginx.conf 是否包含 vhost 目录
+send "grep -n 'include.*vhost\|include.*conf' /www/server/nginx/conf/nginx.conf\r"
+expect -re "root@.*# "
+send "ls -la /www/server/nginx/conf/vhost/\r"
+expect -re "root@.*# "
+send "ls -la /www/server/panel/vhost/nginx/\r"
+expect -re "root@.*# "
+send "cat /www/server/nginx/conf/nginx.conf | tail -40\r"
+expect -re "root@.*# "
+send "exit\r"
+expect eof

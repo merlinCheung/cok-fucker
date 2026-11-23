@@ -222,6 +222,126 @@ def _admin_platform_overview(handler):
     return out
 
 
+def _diag_snapshot(handler):
+    """连接 / 锁 / 引擎 的实时诊断(管理员专用, 只读, 不连游戏服)。
+
+    ⚠️ 2026-11-21 线上故障的教训: 四个用户可见症状(体力「读取失败」/
+    保护罩不显示/背包拉取失败/点打怪失败)其实是**一个**根因 —— 账号锁泄漏。
+    但锁文件写着 "auto-hunt 占用"、网页却说"没有人在打怪", 两边对不上,
+    靠翻 journal 很难定位。这里把三件事摆到一张表上。
+    """
+    out = {"ok": True, "connections": [], "locks": [], "engines": [],
+           "pid": os.getpid()}
+    try:
+        out["connections"] = cok_client.all_live_connections()
+    except Exception as e:  # noqa: BLE001
+        out["connections_error"] = str(e)[:160]
+    # 锁: 每个账号的锁文件里记着 "pid purpose"
+    try:
+        from cok.core import cok_accounts as _acc
+        keys = []
+        for a in _acc.list_accounts():
+            k = a.get("key")
+            if k and k not in keys:
+                keys.append(k)
+        for k in keys:
+            for owner in ("", "u-boss"):
+                lk = ("%s/%s" % (owner, k)) if owner else k
+                holder = ""
+                try:
+                    holder = cok_client.account_holder(lk) or ""
+                except Exception:  # noqa: BLE001
+                    holder = ""
+                if holder:
+                    out["locks"].append({"key": k, "lock_key": lk,
+                                          "holder": holder})
+    except Exception as e:  # noqa: BLE001
+        out["locks_error"] = str(e)[:160]
+    # 引擎: 谁负责哪个号、打怪在不在、最近一次轮询成功没有
+    try:
+        pm = getattr(handler, "platform", None)
+        mgrs = []
+        if pm is not None:
+            for owner, m in list(getattr(pm, "users", {}).items()):
+                mgrs.append((owner, m))
+        for owner, m in mgrs:
+            try:
+                view = getattr(m, "view_key", "")
+                parallel = list(getattr(m, "parallel", []) or [])
+                engines = dict(getattr(m, "engines", {}) or {})
+            except Exception:  # noqa: BLE001
+                continue
+            for key, eng in engines.items():
+                try:
+                    hs = eng._hunter_state()
+                except Exception:  # noqa: BLE001
+                    hs = {}
+                try:
+                    lk = eng._lock_key()
+                except Exception:  # noqa: BLE001
+                    lk = ""
+                try:
+                    holder = cok_client.account_holder(lk) or ""
+                except Exception:  # noqa: BLE001
+                    holder = ""
+                out["engines"].append({
+                    "owner": owner,
+                    "view": view,
+                    "parallel": parallel,
+                    "key": key,
+                    "account_key": getattr(eng, "account_key", ""),
+                    "lock_key": lk,
+                    "lock_holder": holder,
+                    "hunter_running": bool(hs.get("running")),
+                    "hunter_note": str(hs.get("note") or "")[:120],
+                    "last_ok_poll": float(getattr(eng, "last_ok_poll", 0) or 0),
+                    "last_error": str(getattr(eng, "last_error", "") or "")[:160],
+                    "connected": bool(getattr(eng, "connected", False)),
+                    "offline_hold": bool(getattr(eng, "offline_hold", False)
+                                        if callable(getattr(eng, "offline_hold", None))
+                                        else False),
+                    # ⚠️ 2026-11-22: "这个号为什么不动" —— 后台轮询被关 /
+                    #    手动断开 / 按住离线 / 被踢退避 / 扫描占号。
+                    #    线上真有一个号因为「后台轮询」被关, 静默停摆 11 个半小时,
+                    #    页面上只看得到「读取失败」—— 这些字段就是把它变可见的。
+                    "auto_poll": bool((getattr(eng, "settings", {}) or {})
+                                      .get("autoPoll", True)),
+                    "disconnected": bool(getattr(eng, "disconnected", False)),
+                    "phase": str(getattr(eng, "phase", "") or "")[:60],
+                    "poll_paused": str(getattr(eng, "_poll_paused_reason", lambda: "")()
+                                       or "")[:120],
+                    "last_poll": float(getattr(eng, "last_poll", 0) or 0),
+                })
+    except Exception as e:  # noqa: BLE001
+        out["engines_error"] = str(e)[:160]
+    # 线程栈(2026-11-22 线上排障): 某个号的轮询线程卡住时(诊断表里
+    # connected=False、last_ok_poll 停在很久以前), 光看状态只知道"它不干活了",
+    # 不知道**卡在哪一步** —— 翻 journal 也翻不出来(它没报错, 只是不动了)。
+    # ⇒ 把每个 cok-* 线程的当前栈顶几帧一并打出来, 一眼定位死等的位置。
+    try:
+        frames = sys._current_frames()
+        tlist = []
+        for t in threading.enumerate():
+            if not str(t.name).startswith("cok-"):
+                continue
+            f = frames.get(t.ident)
+            stack = []
+            try:
+                while f is not None and len(stack) < 10:
+                    co = f.f_code
+                    stack.append("%s:%s:%s" % (os.path.basename(co.co_filename),
+                                               f.f_lineno, co.co_name))
+                    f = f.f_back
+            except Exception:  # noqa: BLE001
+                pass
+            tlist.append({"name": t.name, "ident": t.ident,
+                          "daemon": bool(t.daemon), "stack": stack})
+        out["threads"] = tlist
+    except Exception as e:  # noqa: BLE001
+        out["threads_error"] = str(e)[:160]
+    return out
+
+
 def _admin_accounts_snapshot(handler, with_errors=False):
     """全平台账号状态快照(管理员专用)。
 
@@ -789,8 +909,36 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._send(403, "无效 token, 请用 ?t=<token> 访问")
                 return
-            self._send(200, _resource_bytes("cok_webui.html"),
-                       "text/html; charset=utf-8")
+            # ⚠️⚠️ 2026-11-23 缓存根治: 给静态资源引用注入**内容版本号**。
+            #   现象: 改完 webui.js 部署后, 浏览器(尤其手机/WebView)顽固用旧缓存 ——
+            #   旧版若是某次部署中途的坏版本, 整份脚本解析失败 ⇒ 所有函数没定义 ⇒
+            #   点任何按钮都报 "renderMall is not defined"。服务端虽发了
+            #   Cache-Control: no-store, 但不少客户端不理这个头。
+            #   ⇒ 把 /webui.js /webui.css 改成 /webui.js?v=<mtime>: 文件一变 URL
+            #     就变, 再顽固的缓存也会被迫重取。do_GET 在入口已剥掉 query
+            #     (path.split("?")[0]), 白名单匹配不受影响。
+            html = _resource_bytes("cok_webui.html")
+            try:
+                # 内联改写(不走 cok_web_shared 的 import * —— 新加的下划线名
+                # 不在它的共享符号绑定表里, 取不到会 NameError)。
+                def _av(fn):
+                    try:
+                        return str(int(os.path.getmtime(_res(fn))))
+                    except OSError:
+                        return "0"
+                text = html.decode("utf-8")
+                jv, cv = _av("cok_webui.js"), _av("cok_webui.css")
+                for old, new in (
+                    ('href="/webui.css"', 'href="/webui.css?v=%s"' % cv),
+                    ("href='/webui.css'", "href='/webui.css?v=%s'" % cv),
+                    ('src="/webui.js"', 'src="/webui.js?v=%s"' % jv),
+                    ("src='/webui.js'", "src='/webui.js?v=%s'" % jv),
+                ):
+                    text = text.replace(old, new)
+                html = text.encode("utf-8")
+            except Exception as e:  # noqa: BLE001
+                _q(e, "注入静态资源版本号")
+            self._send(200, html, "text/html; charset=utf-8")
             return
         if path == "/api/me":
             # 谁登录了 + 他能看到几个账号。前端启动时用它判断要不要显示登录页。
@@ -911,6 +1059,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, {"error": "forbidden"})
                 return
             self._send(200, _admin_accounts_snapshot(self))
+            return
+        if path == "/api/admin/diag":
+            # 连接/锁的实时诊断(仅管理员, 只读)。
+            #
+            # 为什么需要(2026-11-21 线上故障): 用户反馈"切号后体力读不到、
+            # 保护罩不显示、背包拉取失败、点打怪失败", 四个现象其实是**一个**
+            # 根因(账号锁泄漏)。但从页面上看不出来 —— 锁文件里写着
+            # "auto-hunt 占用", 网页却说"没有人在打怪", 光看两边都对不上。
+            # ⇒ 这个接口把三件事摆到一张表里:
+            #    1) 进程内**所有活连接**(谁连着哪个号、活了多久、发了多少请求)
+            #    2) 每个账号的**锁持有者**(锁文件里的 pid + purpose)
+            #    3) 每个引擎的 key / account_key / 打怪状态 / 最近一次轮询
+            # 有了这张表, "谁占着这个号" 一眼可见, 不用再翻 journal。
+            user = self._current_user()
+            if user is None or user.get("role") != "admin":
+                self._send(403, {"error": "forbidden"})
+                return
+            self._send(200, _diag_snapshot(self))
             return
         if path == "/api/admin/overview":
             user = self._current_user()
@@ -1100,10 +1266,21 @@ class Handler(BaseHTTPRequestHandler):
             # 写成 self._scan_start 永远 AttributeError, 页面表现为"点了没反应"。
             eng = self._eng()
             if path == "/api/scan/start":
-                self._send(200, eng._scan_start(body))
+                r = eng._scan_start(body)
+                # ⚠️⚠️ 2026-11-22: 扫描 start/stop **绕过了 /api/action**, 所以之前
+                #   从不失效 state 缓存(只有 /api/action 那条尾巴会失效)。
+                #   后果: 点完扫描后, /api/state 最长 6 秒还回旧快照(scanning 仍是
+                #   False)⇒ "扫描中"按钮不置灰、"停止"不高亮 ⇒ 用户以为"点了没反应"。
+                #   这里显式失效, 让下一轮(含前端 0.7s 快追)立刻读到真实状态。
+                if isinstance(r, dict) and r.get("ok"):
+                    self._invalidate_state_cache(self._current_user() or {})
+                self._send(200, r)
                 return
             if path == "/api/scan/stop":
-                self._send(200, eng._scan_stop())
+                r = eng._scan_stop()
+                if isinstance(r, dict) and r.get("ok"):
+                    self._invalidate_state_cache(self._current_user() or {})
+                self._send(200, r)
                 return
             self._send(200, eng._scan_history())
             return

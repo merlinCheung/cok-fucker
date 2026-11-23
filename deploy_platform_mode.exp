@@ -1,0 +1,64 @@
+#!/usr/bin/expect -f
+set timeout 120
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+set local_dir "/Users/a1234/workspace/me/cok"
+
+# ---- 把 systemd 服务文件 scp 上传 ----
+spawn scp -P $port -o StrictHostKeyChecking=no -r $local_dir/cok-console.service $user@$host:/tmp/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { puts "SCP 完成"; exp_continue }
+    eof { puts "SCP 结束" }
+}
+
+# ---- ssh 进服务器做切换 ----
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+
+# 停止当前服务
+send "systemctl stop cok-console\r"
+expect -re "root@.*# "
+
+# 写入新的平台模式服务文件
+send "cp /tmp/cok-console.service /etc/systemd/system/cok-console.service\r"
+expect -re "root@.*# "
+send "echo '平台模式服务文件已写入'\r"
+expect -re "root@.*# "
+send "cat /etc/systemd/system/cok-console.service\r"
+expect -re "root@.*# "
+
+# 重新加载 systemd
+send "systemctl daemon-reload\r"
+expect -re "root@.*# "
+send "systemctl enable cok-console\r"
+expect -re "root@.*# "
+
+# 启动服务（首次会 bootstrap 初始管理员 boss）
+send "systemctl start cok-console\r"
+expect -re "root@.*# "
+send "echo '服务启动命令已执行'\r"
+expect -re "root@.*# "
+
+# 等待服务启动并打印 bootstrap 信息
+send "sleep 5\r"
+expect -re "root@.*# "
+
+# 检查状态
+send "systemctl status cok-console --no-pager -l | head -30\r"
+expect -re "root@.*# "
+
+# 查看 bootstrap 日志（初始管理员密码会打印在这里）
+send "journalctl -u cok-console --no-pager -n 30\r"
+expect -re "root@.*# "
+
+send "exit\r"
+expect eof

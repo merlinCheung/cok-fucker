@@ -166,7 +166,10 @@ def start(files_dir, port, token):
                     max_requests=int(params.get("max_requests") or 0),
                     resume=bool(params.get("resume")),
                     fresh=bool(params.get("fresh")),
-                    server=2223,
+                    # ⚠️ 区服 id 必须用**本账号**的(桌面端经 _rally_server_id 填进
+                    #   params["server_id"])。写死 2223 ⇒ 2218 区的号被按 2223 �� ⇒
+                    #   扫满整图却 0 玩家(见 cok_engine._scan_start 注释)。
+                    server=int(params.get("server_id") or 2223),
                     keep_app=False,
                     reconnect_every=200,
                     delay=float(params.get("delay") or 0.0),

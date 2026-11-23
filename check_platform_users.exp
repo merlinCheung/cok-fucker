@@ -1,0 +1,21 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+
+# 检查 platform.db 是否已有用户
+send "python3 -c \"import sqlite3; conn=sqlite3.connect('/root/cok-deploy/cok/data/platform.db'); cur=conn.execute('select count(*) from users'); print('USER_COUNT=' + str(cur.fetchone()[0]))\" 2>/dev/null || echo 'NO_DB_OR_TABLE'\r"
+expect -re "root@.*# "
+
+send "exit\r"
+expect eof

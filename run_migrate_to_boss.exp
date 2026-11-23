@@ -1,0 +1,36 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+set local_dir "/Users/a1234/workspace/me/cok"
+set remote_dir "/tmp/cok-deploy-upload"
+
+# 上传迁移脚本
+spawn scp -P $port -o StrictHostKeyChecking=no -r $local_dir/migrate_accounts_to_boss.py $user@$host:$remote_dir/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { puts "SCP 完成"; exp_continue }
+    eof { puts "SCP 结束" }
+}
+
+# ssh 进服务器运行迁移
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+
+send "python3 $remote_dir/migrate_accounts_to_boss.py\r"
+expect -re "root@.*# "
+
+# 验证迁移后结果
+send "python3 - <<'PYEOF'\nimport sys\nsys.path.insert(0, '/root/cok-deploy/cok/core')\nimport cok_accounts\naccs = cok_accounts.list_accounts()\nprint('迁移后账号:')\nfor a in accs:\n    print(' ', a.get('key'), '| owner=', repr(a.get('owner')))\nPYEOF\r"
+expect -re "root@.*# "
+
+send "exit\r"
+expect eof

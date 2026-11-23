@@ -343,7 +343,19 @@ class ConsoleViewModel(private val repo: ConsoleRepository) : ViewModel() {
         _state.update { it.copy(actionOutcome = null) }
     }
 
-    fun switchAccount(key: String) = runAccountAction("切换账号") {
+    fun switchAccount(key: String) = runAccountAction("切换账号", { json ->
+        // 打怪严格按账号隔离(2026-11-23): 切号**不会**把打怪带到新号 ——
+        // 旧号的打怪留在旧号自己身上继续跑(后台托管)。要说清楚, 免得用户
+        // 以为"打怪丢了"或者"它跑到新号上了"。
+        val bg = json.optString("background_hunt").ifBlank { "" }
+        if (bg.isEmpty()) {
+            "切换账号"
+        } else {
+            val label = _state.value.snapshot?.accounts
+                ?.firstOrNull { it.key == bg }?.label ?: bg
+            "已切换 · $label 的自动打怪仍在后台运行(本号未开启)"
+        }
+    }) {
         JSONObject().put("action", "account-switch").put("key", key)
     }
 
@@ -784,14 +796,18 @@ class ConsoleViewModel(private val repo: ConsoleRepository) : ViewModel() {
         JSONObject().put("action", "sky").put("op", "explore")
     }
 
-    private fun runAccountAction(successMessage: String, body: () -> JSONObject) {
+    private fun runAccountAction(
+        successMessage: String,
+        messageOf: (JSONObject) -> String = { successMessage },
+        body: () -> JSONObject,
+    ) {
         viewModelScope.launch {
             if (_state.value.accountActionInFlight) return@launch
             _state.update { it.copy(accountActionInFlight = true, actionMessage = null) }
             val result = repo.action(body())
             val message = result.fold(
                 onSuccess = { json ->
-                    if (json.optBoolean("ok", false)) successMessage
+                    if (json.optBoolean("ok", false)) messageOf(json)
                     else "操作失败：${json.optString("error").ifBlank { "未知错误" }}"
                 },
                 onFailure = { "操作失败：${it.message ?: "未知错误"}" },

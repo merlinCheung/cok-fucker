@@ -1,0 +1,86 @@
+#!/usr/bin/expect -f
+set timeout 300
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+set local_dir "/Users/a1234/workspace/me/cok"
+set remote_dir "/tmp/cok-deploy-upload"
+set deploy_dir "/root/cok-deploy"
+set bak_dir "$deploy_dir/_bak_manual_[exec date +%Y%m%d_%H%M%S]"
+
+# ---- 第 1 步：把整个 cok 包 + systemd 服务文件 scp 上传 ----
+spawn scp -P $port -o StrictHostKeyChecking=no -r \
+    $local_dir/cok \
+    $local_dir/cok-console.service \
+    $user@$host:$remote_dir/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { puts "SCP 完成"; exp_continue }
+    eof { puts "SCP 全部结束" }
+}
+
+# ---- 第 2 步：ssh 进服务器做备份、复制、systemd、重启、验证 ----
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+
+# 创建部署目录
+send "mkdir -p $deploy_dir\r"
+expect -re "root@.*# "
+send "cd $deploy_dir\r"
+expect -re "root@.*# "
+send "pwd\r"
+expect -re "root@.*# "
+
+# 备份（若已有 cok 目录则备份，否则跳过）
+send "mkdir -p $bak_dir; cp -r cok $bak_dir/ 2>/dev/null && echo '备份完成: $bak_dir' || echo '首次部署，无需备份'\r"
+expect -re "root@.*# "
+
+# 复制新文件到部署目录
+send "cp -r $remote_dir/cok/* $deploy_dir/cok/\r"
+expect -re "root@.*# "
+send "cp $remote_dir/cok-console.service /etc/systemd/system/cok-console.service\r"
+expect -re "root@.*# "
+send "echo '文件复制完成'\r"
+expect -re "root@.*# "
+
+# 语法检查关键入口文件
+send "python3 -c \"import ast; ast.parse(open('$deploy_dir/cok/__main__.py').read()); ast.parse(open('$deploy_dir/cok/core/cok_engine.py').read()); ast.parse(open('$deploy_dir/cok/core/cok_scoremall.py').read()); print('语法 OK')\"\r"
+expect -re "root@.*# "
+
+# 显示服务文件确认
+send "cat /etc/systemd/system/cok-console.service\r"
+expect -re "root@.*# "
+
+# 重新加载 systemd 并启动/重启服务
+send "systemctl daemon-reload\r"
+expect -re "root@.*# "
+send "systemctl enable cok-console\r"
+expect -re "root@.*# "
+send "systemctl restart cok-console\r"
+expect -re "root@.*# "
+send "echo '服务重启命令已执行'\r"
+expect -re "root@.*# "
+
+# 等待服务启动
+send "sleep 5\r"
+expect -re "root@.*# "
+
+# 检查服务状态
+send "systemctl status cok-console --no-pager -l | head -25\r"
+expect -re "root@.*# "
+
+# 验证 HTTP
+send "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8770/\r"
+expect -re "root@.*# "
+send "echo ' <- HTTP 状态码'\r"
+expect -re "root@.*# "
+
+send "exit\r"
+expect eof

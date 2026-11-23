@@ -2495,6 +2495,78 @@ python3 dump_bag.py --launch --out bag-items.json --speedup speedup-owned.json
 **元数据**(`speedup-meta.json`, 471 条) 来自 `speedup-items.json` 的分组:
 `seconds`(时长秒) / `type2`(ItemSpdMenu 索引) / `label`(适用场景)。
 
+## 故障排查：账号显示「异常」/ 命令「无响应」（2026-11-19 整理）
+
+网页控制台上「几个账号均显示异常」有**两个互相独立**的原因，两个都要排。
+只修一个，页面还是红的。
+
+### 一、命令「无响应」⇒ 服务端把会话**降级**了（协议问题）
+
+登录成功、心跳(`cmd.ping`)正常，但业务命令全回 0 字节 ⇒ 服务端**版本不对齐**：
+对比登录响应里的 `p.p.serverVersion` 与账号的 `appVersion`。
+详见《COK-游戏服协议实测报告》6.15 节。
+
+### 二、账号「异常」/ 一直不刷新 ⇒ 引擎根本没在跑（配置问题，跟协议无关）
+
+平台模式下引擎是**按需**建的。某个账号要真正被托管并轮询，必须同时满足：
+
+1. 在该用户的**后台运行集**里
+   - 权威：`kv(uid='owner:<用户uid>', k='parallel')`
+   - 快照文件：`data/u/<safe_key(用户uid)>/.parallel`
+   - ⚠️ **库优先**，只改文件不生效
+2. 该账号自己的设置里 **`autoPoll` = true`
+   - 权威：`account_settings` 表里 `key='acct:<gameUid>'` 的 `value`（JSON）
+   - 兜底文件：`data/<gameUid>/automation-settings.json`
+   - ⚠️ 同样**库优先**；老库里**不带 `acct:` 前缀**的旧行不会被读到
+3. 没有 `offlineHold` / `disconnected`（用户手动按过离线 ⇒ 引擎停在离线态不连服）
+
+任何一条不满足 ⇒ 引擎建了也不动，页面就没有数据、摘要里 `last_ok_poll` 为空 ⇒ 显示「异常」。
+
+**服务器上怎么查**：
+
+```bash
+# 每个号的 autoPoll / offlineHold
+for d in /root/cok-deploy/cok/data/*/automation-settings.json; do
+  python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(sys.argv[1],d.get('autoPoll'),d.get('offlineHold'))" "$d"
+done
+
+# 库里的后台运行集(权威)
+python3 - <<'PY'
+import sqlite3
+c=sqlite3.connect('/root/cok-deploy/cok/data/platform.db')
+for r in c.execute("select uid,k,v from kv where k in ('parallel','view_key')"): print(r)
+for r in c.execute("select key,substr(value,1,100) from account_settings"): print(r)
+PY
+```
+
+### 三、服务重启后日志里一条 `rx cmd=` 都没有 ⇒ **没人登录**，不是故障
+
+平台模式下引擎是**第一个登录请求**才建的（`PlatformManager.get(owner)`），
+所以服务重启后没人打开页面 ⇒ 日志里只有启动那几行 ⇒ 看着像"根本没跑"。
+
+想确认它活着，**不用知道管理员密码**：临时插一条会话打一次 `/api/state` 即可
+（`sessions` 表插一行 `sid_hash=sha256(sid)`，`Cookie: cok_sid=<sid>`，用完删掉）。
+
+⚠️ 排查时**按时间窗口看日志**：修复前留下的「命令 xxx 无响应」历史记录还在，
+拿旧日志判断现状会得出错误结论。
+
+### 四、体力药水缺失 ≠ 体力条不显示（2026-11-19 确认）
+
+「体力不足自动喝体力药水」这个开关只决定**体力不够时能不能自动喝一瓶**，
+它**不参与**体力值的读取与展示：
+
+| 数据 | 来源 | 是否依赖药水 |
+|---|---|---|
+| 体力条 当前值/上限 | `autoQueue.status`（响应里 `stamina` / 上限 1000 来自 `ItemSpec auto_kill_monster.k4`） | **否** |
+| 野怪等级范围 / 编成 / 并行数 | `autoQueue.data` | 否 |
+| 打怪本身 | 手动 `world.march`（不依赖药水；体力不足时停在安全阈值等自然恢复） | 否 |
+| 药水实例 uuid / 数量 | `login.init` 返回的 `items` 里的 `200380/200381/200382` | 是（仅决定能否自动喝药） |
+
+前端 `renderHunt()` 只读 `hunt.stamina` / `hunt.stamina_max` 渲染体力条；
+`stamina_items.known=false`（背包里没药水）**不会**让它显示成"读取失败"。
+反过来，如果体力条显示"读取失败"，那是 `autoQueue.status` 这一轮没读回来，
+跟药水一点关系没有 —— 别拿药水当替罪羊，去看 `hunt.error` / journalctl。
+
 ## 安全
 
 * 默认只绑 `127.0.0.1`, 且带随机 token(`--no-token` 可关, 仅建议本机用)

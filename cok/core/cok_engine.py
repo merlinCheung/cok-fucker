@@ -102,6 +102,7 @@ _ENGINE_SHARED_FORWARD = (
     'cok_paths',
     'cok_rally',
     'cok_scoremall',
+    'cok_mall',
     'cok_sky',
     'cok_stamina',
     'cok_users',
@@ -233,10 +234,31 @@ class Engine(object):
         # 用于: ① 账号查询按 owner 过滤 ② 账号锁加 uid 命名空间(防跨用户抢号)
         self.owner = str(owner or "")
         self._hunter_lock = None
+        self._gate_lock_ctx = None
+        # 打怪**启动流程**进行中(2026-11-22 线上根因):
+        #   启动流程会先建好猎人连接(self.hunter_client = cl), 再读兵种库存,
+        #   最后才起猎人线程。这中间**猎人还没 running**, 于是:
+        #     · 轮询线程的 `_close_stale_hunter_client()` 看到"没在跑"就把这条
+        #       连接关掉 -> 启动线程读库存直接 [Errno 9] Bad file descriptor
+        #       (线上 2026-11-21 20:36:14 / 2026-11-22 08:26:33 两次实录);
+        #     · 用户点「停止打怪」/「断开」也会把正在启动的连接一把掀掉。
+        #   ⇒ 用这两个标志把"启动中"这个窗口显式标出来, 别人不许动这条连接。
+        self._hunter_starting_active = False
+        # 启动流程被用户中途取消时的原因(空 = 没被取消)。
+        self._hunter_cancel_note = ""
         # 打怪从停客户端到猎人线程真正标记 running 之间也必须独占账号。
         # 仅检查 hunter.state["running"] 会留下一个建连空窗，后台轮询可能
         # 在这段时间新开连接并被服务端互踢。
         self._hunter_starting = False
+        # 全图扫描的**启动宽限窗口**(2026-11-22 交互修复): 扫描器是独立进程,
+        # 它要先**等着拿**账号锁(timeout=120)才真正开扫, 拿到锁之前既不写
+        # `meta.scanning` 也还没持锁 ⇒ `_scan_status()` 这几秒一直是 False ⇒
+        # 页面点完扫描后"扫描中"按钮不置灰、"停止"不高亮(实测约 7 秒的空窗)。
+        # 打怪靠 `_hunter_starting` 这个**启动即置位**的标志躲过了同样的坑,
+        # 扫描缺一个对等物。⇒ pid 一写就把这个窗口撑到 now+N 秒, 窗口内 +
+        # 进程还活着 ⇒ 当作 running 显示; 真正开扫(meta.scanning 置位)或窗口
+        # 到期后自然让位给真实信号。置 0 = 不在启动窗口。
+        self._scan_starting_until = 0.0
         self.shield_state = {}
         # 背包快照(login.init 实时拉取): {"at": 秒, "items": [原始条目]}
         # None = 还没拉过。保护罩下拉/药水数量/加速道具都从这里来,
@@ -265,12 +287,12 @@ class Engine(object):
         self.sky_disabled = False
         # 福利中心(每日好礼 / 龙之馈赠)的读取与领取状态
         self.welfare_state = {}
-        # 积分商城(ScoreMall, mallId=125)积分任务奖励
+        # 积分商城(ScoreMall, 积分任务奖励)状态
         self.score_state = {}
-        # 积分商城自动购买配置: [{targetId,name,period,maxPrice,num,enabled}]
-        self.score_auto_buy = []
-        # 积分商城可购买商品列表(供页面配置，由 list-buy 填充)
-        self.score_buyable = {}
+        # 商城状态: {mallId: {ok, goods, ...}}
+        self.mall_states = {}
+        # 商城自动购买配置: {mallId: [{targetId,name,period,maxPrice,num,enabled}]}
+        self.mall_auto_buy = {}
         # 联盟(科技树/任务板/捐献/使命/商店)状态
         self.alliance_state = {}
         self.alliance_at = 0.0
@@ -546,19 +568,164 @@ class Engine(object):
         而实际上"所有连接都已经断开了"。
 
         猎人**还在跑**时绝不能关(那是它正在用的连接)。
+
+        ⚠️⚠️ 2026-11-21 加: **猎人线程死了但账号锁还挂着**也要一并收拾。
+        猎人线程自己跑完/崩掉时, 归还账号锁靠的是它 emit("done"/"stopped");
+        万一它没走到那一步(线程被杀、emit 抛异常), 锁就永远挂着 ⇒
+        这个号的所有网页功能(轮询/体力/保护罩/背包/打怪)全被"占用"挡住。
+        ⇒ 这里兜底: 线程不在了 ⇒ 锁必须还回来。
         """
         with self.lock:
             hunter = self.hunter
             state = hunter if isinstance(hunter, dict) else getattr(hunter, "state", None)
             running = bool(state and state.get("running"))
             hc = self.hunter_client
+            started = bool(getattr(self, "_hunter_thread_started", False))
+            thread = getattr(self, "hunter_thread", None)
+            # ⚠️⚠️ **2026-11-22 线上根因**: 猎人**启动流程进行中**时, 它刚建好的
+            #    连接(`self.hunter_client`)正在被启动线程用来读兵种库存。
+            #    以前这里只看"running" —— 启动中 running 还是 False ⇒
+            #    **轮询线程会把这条连接关掉** ⇒ 启动线程读库存时
+            #    `[Errno 9] Bad file descriptor` ⇒ 「点开始打怪失败」。
+            #    (线上实录: 2026-11-21 20:36:14 / 2026-11-22 08:26:33)
+            #    ⇒ 启动中的连接谁都不许动。
+            starting = bool(getattr(self, "_hunter_starting_active", False))
+        if starting:
+            return
+        # 猎人线程已经不在了(死了/根本没起来) -> 账号锁必须归还
+        if started and not (thread and thread.is_alive()):
+            self._release_hunter_lock()
+            with self.lock:
+                self._hunter_thread_started = False
         if running or hc is None:
             return
         self._close_hunter_client()
 
+    def _close_leftover_clients(self):
+        """关掉本进程里连到**这个区服游戏端**的所有 CokClient(不只登记在册的)。
+
+        ⚠️ 为什么要这个(2026-11-20 线上「无法断开连接」):
+        `drop_identity` 只清"登记在册"的连接; 但进程里还可能有**没登记上**的
+        (并行引擎自己 new 的、建连后 claim 失败的、上一轮同步残留的)。
+        用户点「断开连接」时期待的是"这个号彻底下线"—— 只要还剩一条连着,
+        服务端就不让别人上(手机 App 会被顶/顶不上)。
+        这里按 socket 实测: lsof 拿本进程所有 TCP 连接, 对端端口 = 区服端口
+        的一律 close, 同时把 CokClient.sock 置 None(它的 close() 会重复 close,
+        无害), 并注销登记。
+        """
+        import subprocess
+        try:
+            out = subprocess.run(["lsof", "-nP", "-iTCP", "-a", "-p",
+                                  str(os.getpid())],
+                                 capture_output=True, text=True, timeout=8)
+        except Exception:  # noqa: BLE001
+            return 0
+        if out.returncode != 0 or not out.stdout:
+            return 0
+        try:
+            gh, gp = self._hunter_host_port()
+            ports = {int(gp)}
+            extra = getattr(self.args, "login_port", None)
+            if extra:
+                ports.add(int(extra))
+        except Exception:  # noqa: BLE001
+            return 0
+        fds = []
+        for line in out.stdout.splitlines()[1:]:
+            cols = line.split()
+            if len(cols) < 9 or cols[4] != "TCP":
+                continue
+            name = cols[8]
+            if "->" not in name:
+                continue
+            peer = name.split("->")[-1]
+            try:
+                p = int(str(peer).rsplit(":", 1)[-1])
+            except Exception:  # noqa: BLE001
+                continue
+            if p not in ports:
+                continue
+            try:
+                fds.append(int(cols[3].rstrip("urw")))
+            except Exception:  # noqa: BLE001
+                continue
+        n = 0
+        for fd in fds:
+            try:
+                os.close(fd)
+                n += 1
+            except Exception:  # noqa: BLE001
+                continue
+        if n:
+            log("[*] 已关掉 %d 条到游戏服的残留 socket" % n)
+        return n
+
+    # ---------- 连接身份 / 残留清理 ----------
+    def _conn_identity_now(self):
+        """这个账号当前的"连接身份"(gameUid@host:port), 算不出返回 None。
+
+        断开/重连时要用它去登记表里把**这个身份**的连接全收干净 ——
+        进程里可能同账号有多条(网页自己的、并行引擎的、猎人残留),
+        只关手里那条是不够的(2026-11-20「无法断开连接」的根因)。
+        """
+        try:
+            acc = getattr(self.args, "account", None) or {}
+            gh, gp = self._hunter_host_port()
+            return cok_client.conn_identity(acc, gh, gp)
+        except Exception:  # noqa: BLE001
+            return None
+
     def _set_hunter_starting(self, value):
         with self.lock:
             self._hunter_starting = bool(value)
+
+    def _busy_overlay(self):
+        """"正在启动打怪…"这层遮罩的可见性。
+
+        ⚠️ 网页按钮的 spinner 只活在那一次 HTTP 请求里; 请求一返回按钮就复原,
+        但**打怪还在后台启动**(建连/开号/喝药都要时间)。以前这时候页面
+        既不显示"启动中"也没有进度, 用户看到的就是"点了没反应/一直启动中"。
+        现在把启动态做成引擎里的一份真实状态, 页面按它显示遮罩与阶段。
+        """
+        with self.lock:
+            if getattr(self, "_hunter_starting", False):
+                return {"starting": True,
+                        "stage": getattr(self, "_hunter_stage", "") or "准备中",
+                        "since": getattr(self, "_hunter_starting_at", 0)}
+        return {"starting": False}
+
+    def _set_hunter_stage(self, text):
+        """记录打怪启动到了哪一步(给页面显示, 也便于日志定位卡在哪)。"""
+        with self.lock:
+            self._hunter_stage = str(text or "")
+
+    def _busy_wait(self, timeout, fn, *a, **kw):
+        """在**后台线程**里跑一个同步操作, 最多等 timeout 秒。
+
+        为什么要这么包一层: 打怪启动是个长活(建连 + 停 App + 拿锁 + 匹配编队),
+        以前整个跑在 HTTP 请求线程里 —— 前端转圈转到超时, 用户看到的就是
+        "一直启动中"。后台线程跑 + 主线程带超时等, 页面能立刻拿到
+        "已受理, 启动中" 这样的反馈, 而不是无限转圈。
+
+        返回 (done, result): done=False 表示还在跑(result 是 None)。
+        """
+        box = {}
+
+        def runner():
+            try:
+                box['r'] = fn(*a, **kw)
+            except Exception as e:  # noqa: BLE001
+                box['e'] = e
+
+        t = threading.Thread(target=runner, name="cok-busy-%s" % (timeout,),
+                             daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            return False, None
+        if 'e' in box:
+            raise box['e']
+        return True, box.get('r')
 
     # ---- 每账号的数据文件路径(并行模型的地基) ----
     # ⚠️ cok_map 的数据目录是**进程内全局**(DEFAULT_INDEX 等)。单引擎时靠
@@ -603,6 +770,12 @@ class Engine(object):
         except Exception as e:
             _quiet(e, "扫描归档入库")
         try:
+            # ⚠️ 必须带 account_key —— 否则 cok_map.record_scan 里的
+            #    account_state_set 拿到空字符串会直接跳过(它的设计如此),
+            #    结果就是"扫描跑完了, 页面/管理页却一片空白"。
+            rec.setdefault("account_key", self.account_key or "")
+            cok_map.record_scan(dict(rec), uid=(self.account_key or None))
+            # 库那份再同步一次(文件里的 runs 可能已经被别的进程更新过)
             _store.account_state_set(
                 self.account_key or "",
                 scan_history=cok_map.load_history(self._history_path()))
@@ -1257,9 +1430,22 @@ class Engine(object):
             try:
                 result = self.refresh_now()
                 if not result.get("ok"):
+                    note = str(result.get("note") or "")
                     with self.lock:
-                        self.phase = "同步失败"
-                        self.last_error = str(result.get("note") or "读取游戏数据失败")[:200]
+                        # ⚠️⚠️ **2026-11-22**: "让出账号"(自动打怪占用连接 / App 在线)
+                        #    是**设计内**的让路, **不是故障**。
+                        #    以前一律写成 phase="同步失败" + last_error=原因
+                        #    ⇒ 页面顶灯报「连接异常」、诊断里也挂一条错误 ——
+                        #    线上实测: 打怪运行时点「重连」就变成这样。
+                        #    ⇒ 让路只改 phase, 不写 last_error(还顺手清掉上一轮的残留)。
+                        if "让出账号" in note:
+                            self.phase = ("自动打怪占用连接"
+                                          if self._hunter_active() else "已让出账号")
+                            self.last_error = None
+                        else:
+                            self.phase = "同步失败"
+                            self.last_error = str(
+                                result.get("note") or "读取游戏数据失败")[:200]
             finally:
                 with self.lock:
                     self._sync_inflight = False
@@ -1612,9 +1798,9 @@ class Engine(object):
         # 积分商城: 积分任务奖励, 按设置自动领
         self.phase = "积分商城"
         self._safe_tick(self._score_tick)
-        # 积分商城: 自动购买(按用户勾选的商品、周期购买)
-        self.phase = "积分商城购买"
-        self._safe_tick(self._score_auto_buy_tick)
+        # 商城: 自动购买(按用户勾选的商品、周期购买)
+        self.phase = "商城自动购买"
+        self._safe_tick(self._mall_tick)
         # 联盟: 科技树/任务板/捐献/使命/商店(只读, 写操作由页面显式触发)
         self._safe_tick(self._alliance_tick)
         # 领地自动收取(定时结算已产出的资源, 无损)
@@ -1950,99 +2136,111 @@ class Engine(object):
             "last_auto": st.get("last_auto") or "",
             "last_claim": st.get("last_claim"),
             "autoClaim": bool(self.settings.get("scoreAutoClaim", False)),
-            # 积分商城自动购买配置(给页面编辑)
-            "autoBuy": bool(self.settings.get("scoreAutoBuy", False)),
-            "autoBuyItems": [dict(it) for it in (self.score_auto_buy or [])],
-            # 当前商城可购买商品列表(供页面配置)
-            "buyable": (self.score_buyable or {}).get("goods") or [],
-            "buyableMonthIntegral": (self.score_buyable or {}).get("monthIntegral"),
-            "buyableError": (self.score_buyable or {}).get("error"),
         }
 
-    def _score_auto_buy_tick(self, client=None):
-        """积分商城自动购买: 按用户勾选的商品+周期，每天/每周/每月购买一次。
+    def _mall_tick(self, client=None):
+        """商城自动购买定时 tick: 遍历所有已配置自动购买的商城/商品,
+        按日/周/月周期去重，只在未达上限且价格未超 maxPrice 时购买。
 
-        复用当前连接，不额外占号。购买是**真实写操作**(扣积分)，
-        所以只有在：
-          1. 用户开启了 scoreAutoBuy；
-          2. 该商品本周期内尚未购买(按 alreadyBuyTimes/buyTimes 或本地去重)；
-          3. 价格未超过用户设的 maxPrice；
-        时才发 mall.buy。
+        复用当前连接，不额外占号。
         """
         cli = client or self.daemon.client
         if cli is None:
             return
-        if not bool(self.settings.get("scoreAutoBuy", False)):
-            return
-        items = [it for it in (self.score_auto_buy or []) if it.get("enabled")]
-        if not items:
-            return
-        try:
-            st = cok_scoremall.list_buyable(cli)
-        except Exception as e:  # noqa: BLE001
-            with self.lock:
-                self.score_auto_buy_error = str(e)[:160]
-            return
-        if not st.get("ok"):
-            with self.lock:
-                self.score_auto_buy_error = st.get("error") or "积分商城读取失败"
+        if not self.mall_auto_buy:
             return
         now = int(time.time())
         today = self._today_str()
         acted = []
-        for it in items:
-            target_id = str(it.get("targetId") or "")
-            if not target_id:
+        for mall_id, items in (self.mall_auto_buy or {}).items():
+            enabled_items = [it for it in items if it.get("enabled")]
+            if not enabled_items:
                 continue
-            period = str(it.get("period") or "daily")
-            max_price = it.get("maxPrice")
-            # 去重: 同一周期内已买过就不再买
-            last_key = "score_buy_%s" % target_id
-            last = getattr(self, last_key, None)
-            if last:
-                last_day = last.get("day", "")
-                last_period = last.get("period", period)
-                if last_period == period and last_day == today:
-                    continue  # 本周期已买
-            # 找商品
-            goods = None
-            for g in st.get("goods") or []:
-                if str(g.get("targetId")) == target_id:
-                    goods = g
-                    break
-            if not goods:
-                acted.append("商品 %s 未在商城中找到" % target_id)
+            # 先读一次该商城商品
+            try:
+                st = cok_mall.list_mall(cli, mall_id)
+            except Exception as e:  # noqa: BLE001
+                with self.lock:
+                    self.mall_states[mall_id] = {"ok": False, "error": str(e)[:160]}
                 continue
-            # 检查是否已达购买上限(服务端字段)
-            already = int(goods.get("alreadyBuyTimes") or 0)
-            limit = int(goods.get("buyTimes") or 0)
-            if limit and already >= limit:
-                acted.append("商品 %s 已达上限(%d/%d)" % (target_id, already, limit))
+            if not st.get("ok"):
+                with self.lock:
+                    self.mall_states[mall_id] = st
                 continue
-            # 检查价格上限
-            price = goods.get("price")
-            if max_price is not None and price is not None:
-                try:
-                    if float(price) > float(max_price):
-                        acted.append("商品 %s 价格%s超过上限%s，跳过" % (target_id, price, max_price))
+            with self.lock:
+                self.mall_states[mall_id] = st
+            for it in enabled_items:
+                target_id = str(it.get("targetId") or "")
+                if not target_id:
+                    continue
+                period = str(it.get("period") or "daily")
+                max_price = it.get("maxPrice")
+                # 去重: 同一商城+商品+周期内已买过就不再买
+                last_key = "mall_buy_%s_%s" % (mall_id, target_id)
+                last = getattr(self, last_key, None)
+                if last:
+                    last_day = last.get("day", "")
+                    last_period = last.get("period", period)
+                    if last_period == period and last_day == today:
                         continue
-                except (TypeError, ValueError):
-                    pass
-            # 执行购买
-            r = cok_scoremall.buy_item(cli, target_id, num=int(it.get("num") or 1), force_buy=int(it.get("forceBuy") or 0))
-            if r.get("ok"):
-                acted.append("已购买 %s(%s) ×%d，花费%s" % (
-                    goods.get("name") or target_id, target_id, int(it.get("num") or 1),
-                    r.get("costNum") or "?"))
-                setattr(self, last_key, {"day": today, "period": period})
-            else:
-                acted.append("购买 %s 失败: %s" % (target_id, r.get("errorCode") or r.get("error") or "未知"))
+                # 找商品
+                goods = None
+                for g in st.get("goods") or []:
+                    if str(g.get("targetId")) == target_id:
+                        goods = g
+                        break
+                if not goods:
+                    acted.append("商城 %s 商品 %s 未找到" % (mall_id, target_id))
+                    continue
+                # 服务端上限
+                already = int(goods.get("alreadyBuyTimes") or 0)
+                limit = int(goods.get("buyTimes") or 0)
+                if limit and already >= limit:
+                    acted.append("商城 %s 商品 %s 已达上限(%d/%d)" % (mall_id, target_id, already, limit))
+                    continue
+                # 价格上限
+                price = goods.get("price")
+                if max_price is not None and price is not None:
+                    try:
+                        if float(price) > float(max_price):
+                            acted.append("商城 %s 商品 %s 价格%s超过上限%s，跳过" % (mall_id, target_id, price, max_price))
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                # 执行购买
+                r = cok_mall.buy_mall_item(cli, mall_id, target_id,
+                                           num=int(it.get("num") or 1),
+                                           force_buy=int(it.get("forceBuy") or 0))
+                if r.get("ok"):
+                    acted.append("商城 %s 已购买 %s(%s) ×%d，花费%s" % (
+                        mall_id, goods.get("name") or target_id, target_id,
+                        int(it.get("num") or 1), r.get("costNum") or "?"))
+                    setattr(self, last_key, {"day": today, "period": period})
+                else:
+                    acted.append("商城 %s 购买 %s 失败: %s" % (
+                        mall_id, target_id, r.get("errorCode") or r.get("error") or "未知"))
         if acted:
             note = "; ".join(acted)
-            self.daemon.emit("score_auto_buy", {"note": note})
+            self.daemon.emit("mall_auto_buy", {"note": note})
             with self.lock:
-                self.score_auto_buy_last_note = note
-                self.score_auto_buy_last_at = now
+                self.mall_auto_buy_last_note = note
+                self.mall_auto_buy_last_at = now
+
+    def _mall_view(self):
+        """商城给页面用的视图: 所有商城状态 + 自动购买配置。"""
+        states = {}
+        for mid, st in (self.mall_states or {}).items():
+            states[mid] = dict(st or {})
+        auto = {}
+        for mid, items in (self.mall_auto_buy or {}).items():
+            auto[mid] = [dict(it) for it in items]
+        return {
+            "states": states,
+            "auto": auto,
+            "last_note": getattr(self, "mall_auto_buy_last_note", "") or "",
+            "last_at": getattr(self, "mall_auto_buy_last_at", 0) or 0,
+            "malls": {mid: meta for mid, meta in cok_mall.MALLS.items()},
+        }
 
     def _today_str(self):
         """按服务器日期(北京时间)返回今天字符串，用于日/周/月去重。"""
@@ -2547,32 +2745,96 @@ class Engine(object):
             加上服务器没 adb(app_online 恒 False)→ 引擎起来就无条件连游戏服;
           · 一次「全部刷新」(refresh-all)会对每个托管号调 refresh-now, 把闸门清掉。
         把断开意图落盘, 循环和 refresh-all 都据此跳过, 才真正"断得住"。
+
+        ⚠️⚠️ 顺序很重要(2026-11-20 修「点断开没反应」):
+        原实现第一件事就是 `with self.op_lock:` —— 而 op_lock 是**整轮同步**
+        的总闸(里面 login.init 实测要 45~60 秒, 页面显示"正在同步/背包/联盟")。
+        用户点「断开」时若正赶上一轮同步, 就得排在整轮后面, HTTP 早就
+        超时了(实测 90 秒不返回, 而日志里"用户主动断开连接"却出现了 ——
+        说明函数体其实跑完了, 只是响应发不出去)。
+        现在改成: **先置标志**(disconnected / offlineHold 先落), 再去拿锁
+        关连接, 且拿锁带 5 秒超时 —— 拿不到就不再等, 连接交给正在跑的那轮
+        自己收尾(它会看到 offlineHold 并停在离线)。用户点一下, 页面立刻进入
+        "已断开", 不再有"点了没反应"。
         """
         notes = []
-        # 1) 打怪常驻连接
-        if self.hunter and self.hunter.state.get("running"):
+        # 0) 先落标志 —— 必须在拿 op_lock 之前。
+        #    正在跑的那轮同步/轮询看到 offlineHold 就会停在离线, 不会再拉起连接。
+        self._set_offline_hold(True)
+        with self.lock:
+            self.disconnected = True
+            self.connected = False
+            self.app_yield = False
+        # 1) 打怪常驻连接(停打怪本身不依赖 op_lock, 原实现就放在锁外)
+        if self._hunter_active():
             try:
                 self._hunter_stop()
                 notes.append("已停自动打怪")
             except Exception:  # noqa: BLE001
                 pass
-        # 2) 关后台连接
-        with self.op_lock:
+        # 2) 关后台连接 —— **带超时**地拿 op_lock, 不再无限等整轮同步。
+        if self.op_lock.acquire(timeout=5.0):
             try:
-                if self.daemon.client:
-                    self.daemon.client.close()
+                try:
+                    if self.daemon.client:
+                        self.daemon.client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self.daemon.client = None
+            finally:
+                self.op_lock.release()
+        else:
+            # 拿不到 = 有别的线程正在跑一整轮同步。不阻塞用户: 连接会被
+            # 那一轮收尾(它接下来就会看到 offlineHold), 或下一轮轮询的让路分支关掉。
+            notes.append("有同步正在进行, 连接会在本轮结束后关闭")
+            # 兜底: 开一个短延时线程, 等那一轮同步自己放锁后把连接关掉。
+            # 用户已经看到"已断开"了, 这里只是让"真的不再连着"也成立。
+            def _close_when_free():
+                for _ in range(60):            # 最多等 60 秒
+                    time.sleep(1.0)
+                    if not self.op_lock.acquire(timeout=0.2):
+                        continue
+                    try:
+                        if self.daemon.client is not None:
+                            try:
+                                self.daemon.client.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                            self.daemon.client = None
+                        return
+                    finally:
+                        self.op_lock.release()
+            try:
+                threading.Thread(target=_close_when_free, daemon=True,
+                                 name="disc-close-later").start()
             except Exception:  # noqa: BLE001
                 pass
-            self.daemon.client = None
-            with self.lock:
-                self.disconnected = True
-                self.connected = False
-                self.app_yield = False
-        # 3) 落盘持久离线意图: 跨重启有效, refresh-all 会据此跳过。
+        # 2b) 清掉**这个账号**遗留的连接登记 —— 否则"断开"只关掉了
+        #     自己手里那个 client 对象, 登记表里若还挂着别的对象
+        #     (并行引擎/上一轮同步残留/猎人残留), 之后点「重连」会被自己
+        #     挡成「同账号已有另一条活跃连接」。
+        n = 0
+        try:
+            n = cok_client.drop_identity(self._conn_identity_now())
+            if n:
+                notes.append("清掉 %d 条该账号的残留连接" % n)
+        except Exception as e:  # noqa: BLE001
+            _quiet(e, "断开时清理连接登记")
+        # 2c) 上面按"身份"收的是登记在册的; 再补一刀**按 socket 实测**:
+        #     同一进程里若还有连着该区服游戏端的 socket(登记表漏登记的那种),
+        #     一并关掉。断开的语义是"这个号彻底下线", 不能只关掉"我以为的那条"。
+        try:
+            k = self._close_leftover_clients()
+            if k:
+                notes.append("关掉 %d 条到游戏服的残留 socket" % k)
+        except Exception as e:  # noqa: BLE001
+            _quiet(e, "断开时按 socket 清理")
+        # 3) 再落一次(兜住中途被别的线程改掉的极端情况)。
         self._set_offline_hold(True)
         self.daemon.emit("disconnected", {"note": "用户主动断开连接"})
         tail = ("(" + " · ".join(notes) + ")") if notes else ""
         return {"ok": True, "note": "已断开连接, 账号已让出" + tail}
+
 
     def _set_offline_hold(self, held):
         """写入并落盘账号级"离线按住"意图(offlineHold)。
@@ -2594,6 +2856,15 @@ class Engine(object):
         return bool(self.settings.get("offlineHold"))
 
     def _loop(self):
+        # ⚠️ 线程名里带上账号 key(2026-11-22 线上排障):
+        #    三个号各跑一个 "cok-web-engine" 线程, 线程名一样 ⇒ 诊断端点
+        #    根本没法判断"是哪个号的轮询线程卡住了"。改成
+        #    "cok-web-engine-<gameUid>", 栈一打出来就知道是谁。
+        try:
+            threading.current_thread().name = "cok-web-engine-%s" % (
+                getattr(self, "account_key", "") or getattr(self, "key", "") or "?")
+        except Exception:  # noqa: BLE001
+            pass
         while not self._stop.is_set():
             try:
                 # 全图扫描在跑时, 主动把账号让给扫描器(否则两边互抢锁)
@@ -2670,6 +2941,10 @@ class Engine(object):
                     # 用户关掉了自动轮询: 不连游戏服, 只等用户手动点「立即刷新」
                     with self.lock:
                         self.connected = False
+                        # ⚠️ 2026-11-22: 之前这里什么都不说, 页面上只剩「读取失败」——
+                        #    用户根本看不出是自己把开关关了(线上真有一个号是这样
+                        #    静默停摆 11 个半小时的)。⇒ 把状态摆出来。
+                        self.phase = "后台轮询已关闭"
                     for _ in range(3):
                         if self._stop.is_set():
                             break
@@ -2824,6 +3099,11 @@ class Engine(object):
                 "offline_hold": bool(self.settings.get("offlineHold")),
                 # 被踢后的退避截止(秒); 0 = 不在退避中。前端据此显示倒计时。
                 "kick_backoff_until": float(getattr(self, "_kick_backoff_until", 0) or 0),
+                # ⚠️ 2026-11-22: 这个号**为什么不动**(后台轮询关掉 / 手动断开 /
+                #    按住离线 / 被踢退避 / 扫描占号)。以前这些都不显示, 页面上
+                #    只剩一句「读取失败」—— 用户看不出是自己关了开关还是坏了。
+                "auto_poll": bool(self.settings.get("autoPoll", True)),
+                "poll_paused": self._poll_paused_reason(),
                 # ondemand 模式轮完就断开, connected 永远是 False ——
                 # 顶栏灯要用"有没有拿到数据"来判断, 否则一直显示"空闲"
                 "has_data": bool(self.last_poll and not self.last_error),
@@ -2837,8 +3117,10 @@ class Engine(object):
                 "gold": self.gold,
                 "states": self._translate_states(self.states),
                 "task_stats": self._task_stats_view(),
-                "hunt": self.hunt,
+                "hunt": self._hunt_view(),
                 "hunter": self._hunter_state(),
+                # 打怪启动遮罩(网页按它显示"启动中/正在哪一步")
+                "hunter_starting": self._busy_overlay(),
                 # 体力药水实例(纯本地读缓存, 不占号)
                 "stamina_items": cok_stamina.status(self.account_key),
                 # 背包快照拉取时间(秒): 前端据此显示"数据是刚拉的/还没拉"
@@ -3574,12 +3856,23 @@ class Engine(object):
             cli = self.daemon.client
             if cli is None:
                 return False, {"error": "还没有连接游戏服"}
+            # 缩短单次等待: 旧值 60s × retries=1 重发 = 最长 120s+, 期间
+            # op_lock 被占着, 切号后的 sync_in_background 排在后面干等。
+            # 实测正常号 login.init 5~20s 就回; 25s 没回的基本是连接被顶掉/
+            # 服务端丢弃, 与其耗 120s 不如早失败早退避(见 _bag_auto_at 退避)。
             try:
-                r = cli.call("login.init", {}, retries=1, timeout=timeout)
+                r = cli.call("login.init", {}, retries=1,
+                             timeout=min(timeout, 25.0))
             except Exception as e:  # noqa: BLE001
                 _quiet(e, "拉背包 login.init")
                 print("[bag] login.init 失败 %.1fs: %s"
                       % (time.time() - t0, str(e)[:100]), flush=True)
+                # ⚠️ 失败也要记时间(2026-11-21 服务器实测): 旧代码失败时
+                # `_bag_auto_at` 不更新 -> 下一轮 _bag_should_auto_refresh
+                # 仍然 True -> 每轮轮询都再花 100+ 秒拉一次, 永远卡着,
+                # 连切号后同步都被拖死。失败后退避 TTL 再试。
+                with self.lock:
+                    self._bag_auto_at = time.time()
                 return False, {"error": "拉背包失败: %s" % str(e)[:120]}
             print("[bag] login.init 成功 %.1fs" % (time.time() - t0), flush=True)
         p = r.get("__params__") or {}
@@ -3734,6 +4027,53 @@ class Engine(object):
             with self.lock:
                 self.connected = True
 
+    def _poll_paused_reason(self):
+        """这个号为什么现在不轮询(空 = 正常在轮询)。
+
+        ⚠️⚠️ **2026-11-22 线上根因**: 有一个号的「后台轮询」开关是关的
+        (`autoPoll=false`), 引擎的循环就**永远不连游戏服** —— 页面上只剩
+        一句「读取失败」, 看上去像坏了; 实际只是开关关了(还是被别的号串写关的)。
+        ⇒ 把"为什么不动"算出来, 让页面/诊断都能说清楚。
+        """
+        with self.lock:
+            disconnected = bool(self.disconnected)
+        if disconnected:
+            return "已手动断开(点「重连」恢复在线)"
+        if bool(self.settings.get("offlineHold")):
+            return "已按住离线(点「重连」恢复在线)"
+        if not self.settings.get("autoPoll", True):
+            return "后台轮询已关闭(在「设置」里打开「后台轮询」即可恢复)"
+        if getattr(self, "_suspend_poll", False):
+            return "全图扫描占用账号, 已让出连接"
+        until = float(getattr(self, "_kick_backoff_until", 0) or 0)
+        if until > time.time():
+            return ("被服务端踢下线, 退避中(还有 %d 分钟)"
+                    % max(1, int((until - time.time()) // 60)))
+        return ""
+
+    def _hunt_view(self):
+        """给前端看的体力快照(**纯内存**, 不碰网络, 不占号)。
+
+        ⚠️ `self.hunt` 是"上一轮轮询"的快照, 刚起来/刚切号时是**空 dict**。
+        空 dict 传到前端 -> `h.error` / `h.connected` 都是 undefined ->
+        前端既不显示"读取失败"也不显示"未连接", 只能显示**假的 "0 / 100"**
+        (看着像"体力为 0", 其实是"根本没数据")。
+
+        ⇒ 这里在没有数据时补一个**结构化**的"未连接", 让前端说人话;
+        账号被用户按住离线时, 直接说清楚"已断开(手动), 点「重连」"。
+        """
+        with self.lock:
+            hunt = dict(self.hunt or {})
+        if hunt:
+            return hunt
+        out = {"connected": False, "stamina": None, "stamina_max": None}
+        if self.offline_held():
+            out["note"] = "该账号已断开(手动), 点「重连」恢复在线"
+        else:
+            out["note"] = "未连接游戏服"
+        return out
+
+
     def _hunt_state(self):
         """打野怪状态: 体力 / 野怪等级 / 自动打怪设置(只读)。"""
         # AutoHunter 独占这条 socket 时，不能从 HTTP 线程再发 read_data/status：
@@ -3743,13 +4083,63 @@ class Engine(object):
             with self.lock:
                 state = self._hunter_state()
                 cached = dict(self.hunt or {})
+            # 猎人刚起来、还没读到第一帧体力时, 显示上一次已知的体力(通常 0/100
+            # 是"没数据"的默认值), 不要让页面把"启动中"误判成"读取失败"
+            if state.get("starting") and cached.get("stamina") is None:
+                cached["stamina"] = 0
+                cached["stamina_max"] = cached.get("stamina_max") or 100
+                cached["starting"] = True
             for key in ("stamina", "stamina_max", "last_stamina_time", "status"):
                 if state.get(key) is not None:
                     cached[key] = state[key]
+            # ⚠️⚠️ **必须清掉上一轮遗留的 error**(2026-11-21 线上根因):
+            # `self.hunt` 是上一轮轮询的快照, 那一轮如果因为"没有连接"失败过,
+            # 里面就会留下 {"error": "'NoneType' object has no attribute 'call'"}。
+            # 上面把猎人的体力覆盖进来了, 但 error 还在 ⇒
+            # 前端 `h.error && !au.running` 判定成立 ⇒ 页面显示**"读取失败"**,
+            # 而实际上体力是好的 —— 这正是用户看到的「不展示体力, 提示读取失败」。
+            # ⇒ 拿到有效体力就说明这次读到了, 旧的 error 过期了。
+            if cached.get("stamina") is not None and cached.get("error"):
+                cached.pop("error", None)
+            return cached
+        if self.daemon.client is None:
+            # ⚠️ 没有连接时**不要**去调 `cok_hunt.snapshot(None)` ——
+            # 那会抛 AttributeError('NoneType' object has no attribute 'call'),
+            # 被 catch 成 {"error": ...} ⇒ 前端显示"读取失败"。
+            # 这里明确告诉前端"还没连上", 让它显示"未连接"而不是"读取失败"。
+            with self.lock:
+                cached = dict(self.hunt or {})
+            cached.pop("error", None)
+            cached["connected"] = False
+            cached.setdefault("note", "未连接游戏服")
+            cached.setdefault("stamina", None)
+            cached.setdefault("stamina_max", None)
             return cached
         try:
             return cok_hunt.snapshot(self.daemon.client)
         except Exception as e:  # noqa: BLE001
+            # ⚠️⚠️ 2026-11-22 终验补漏(线上 44056610002223 两轮稳定复现):
+            # snapshot 在**轮询中途** socket 被关掉时会抛
+            # `OSError: [Errno 9] Bad file descriptor`。这条路径以前只返回裸
+            # {"error": ...} ⇒ 丢掉上一轮已知体力、也没有结构化字段 ⇒
+            # 前端 `h.error && !running` 命中 ⇒ 页面显示「读取失败」,
+            # 一直挂到下一轮成功轮询才被覆盖。但这**不是"读失败"**, 是连接
+            # 瞬断(下一轮会自动重连), 和 RC-4/RC-10 的「没连上」是同一类
+            # "别甩裸错误给用户"的坑, 之前只补了 client is None 这一半。
+            # ⇒ socket 没了就按"重连中"兜底: 保留上一轮已知体力, 不留裸 error。
+            try:
+                gone = cok_hunt._is_socket_gone_error(e)
+            except Exception:  # noqa: BLE001
+                gone = False
+            if gone:
+                with self.lock:
+                    cached = dict(self.hunt or {})
+                cached.pop("error", None)
+                if cached.get("stamina") is None:
+                    cached["connected"] = False
+                    cached.setdefault("note", "连接已断开, 正在重连…")
+                    cached.setdefault("stamina_max", None)
+                return cached
             return {"error": str(e)[:160]}
 
     # ---------------- 自动打怪(常驻连接) ----------------
@@ -3806,6 +4196,18 @@ class Engine(object):
         cl.connect(force=True)
         cl.bin_handshake()
         cl.login()
+        # ⚠️⚠️ **服务端会丢弃新连接的首条业务请求**(2026-11-21 线上实测):
+        #    猎人连接建好后第一条命令(world.user.march)必然无响应,
+        #    要白等满 30 秒超时才重发成功 ⇒ 「点开始打怪」多等半分钟,
+        #    页面看着像"卡住"。
+        # ⇒ 先发一条**便宜的探测命令**把这一次"被丢弃"消耗掉(最多等 3 秒),
+        #    后面所有命令就都是正常速度。
+        #    探测命令的 `_cok_` 序号会被占用 ⇒ 它的(迟到的)响应不会被
+        #    后面真正那条命令认领(序号不同)⇒ 不会串帧。
+        try:
+            cl.call("cmd.ping", {}, retries=0, timeout=3.0)
+        except Exception:  # noqa: BLE001
+            pass
         # 被动学习"服务端下发的道具实例 uuid"(玩家背包没有只读接口,
         # 只能从领奖/掉落/获得道具的响应里学到 uuid)。
         self._attach_item_learner(cl)
@@ -3884,7 +4286,7 @@ class Engine(object):
             self.hunter_client = cl
         return cl
 
-    def _auto_squad_spec(self, num, squads, mix=1):
+    def _auto_squad_spec(self, num, squads, mix=1, client=None):
         """按**当前库存**自动搭配编成: 每队可含**多个兵种**(混编),
         同一种兵可以拆多队、也可以一支队回来后连续出征。
 
@@ -3905,29 +4307,330 @@ class Engine(object):
           且 2026-11-09 用行军 uuid 精确确认了可同时在外)。
         * 按战力从高到低挑(先派强的)。
         """
-        try:
-            army = cok_hunt.read_march(self.daemon.client)["army"]
-        except Exception:  # noqa: BLE001
+        # ⚠️⚠️ **2026-11-21 修: 读库存失败不能一律当成"没有空闲兵"**。
+        # 以前这里 `except: army = []` 把所有异常都吞了, 于是
+        # "还没连上游戏服"(client 是 None)和"兵确实都在治疗中"返回**同一个**
+        # 结果, 报错永远是"没有有空闲兵的兵种(全在治疗中?), 或库存不足" ——
+        # 指向一个根本不存在的方向。`why` 字段保留真实原因给调用方。
+        why = ""
+        cli = client if client is not None else self.daemon.client
+        if cli is None:
+            why = ("还没连上游戏服, 读不到兵种库存"
+                   "(点「重连」恢复在线, 或等一轮轮询连上后再开打怪)")
             army = []
+        else:
+            try:
+                # ⚠️ 2026-11-22: 短 timeout(12 秒)+ 自动重发一次 ——
+                #    服务端会丢弃新连接的首条业务请求(线上实测), 重发就好;
+                #    但别用默认的 30 秒干等(这条命令正常 0.1 秒就回)。
+                army = cok_hunt.read_march(cli, timeout=12.0)["army"]
+            except Exception as e:  # noqa: BLE001
+                why = "读兵种库存失败: %s" % str(e)[:120]
+                # ⚠️⚠️ **2026-11-22 (RC-19 收尾)**: 读库存**过程中**用户点了
+                #    「停止打怪」⇒ 连接被关 ⇒ 读库存抛 EBADF。
+                #    这**不是故障**, 是用户主动取消 ⇒ 必须走「取消」路径,
+                #    不能把 `[Errno 9] Bad file descriptor` 甩到页面上。
+                #    线上实录: 2026-11-22 09:58:50
+                #      「[hunt] 启动流程结束 ok=False res={'ok': False,
+                #        'error': '读兵种库存失败: 连接已被关闭([Errno 9]
+                #        Bad file descriptor) —— 多半是同时点了「停止打怪」…'}」
+                #    ⇒ 先看取消标志: 有 ⇒ 直接报「已取消」。
+                try:
+                    with self.lock:
+                        cancelled = self._hunter_cancel_note
+                except Exception:  # noqa: BLE001
+                    cancelled = ""
+                if cancelled:
+                    return {"spec": [], "num": 0, "squads": 0, "total": 0,
+                            "short": False, "note": cancelled,
+                            "why": cancelled, "cancelled": True}
+                # ⚠️ 2026-11-22: 连接被人关掉时, 原始异常是
+                #    `[Errno 9] Bad file descriptor` —— 一看就不知道是啥。
+                #    说清楚是"连接被关闭(多半是同时点了停止打怪/断开)"。
+                try:
+                    gone = cok_hunt._is_socket_gone_error(e)
+                except Exception:  # noqa: BLE001
+                    gone = False
+                if gone:
+                    why = ("读兵种库存失败: 连接已被关闭(%s) —— "
+                           "多半是同时点了「停止打怪」或「断开连接」" % str(e)[:60])
+                army = []
         plan = cok_hunt.plan_squads(army, num, squads, mix)
         plan["spec"] = [{"troops": [{"army_id": str(t["army_id"]),
                                      "num": int(t["num"])}
                                     for t in (s.get("troops") or [])]}
                         for s in plan["slots"]]
+        if why:
+            plan["why"] = why
         return plan
 
     def _hunter_start(self, body):
-        """开启自动打怪循环。会用一条**常驻连接**(App 会被踢下线)。"""
+        """开启自动打怪(网页/安卓入口): 后台线程做，立刻返回"已受理"。
+
+        ⚠️ **不能在 HTTP 请求线程里跑完整的启动流程**(2026-11-19):
+        启动要建连 + 停 App + 抢账号锁 + 按库存编组, 以前整段跑在请求线程里 ——
+        前端按钮转到 HTTP 超时, 页面看到的就是"一直启动中", 而实际上后台还在
+        慢慢启动(甚至早就失败了, 但页面永远转圈)。
+        现在: 启动态(`_hunter_starting`)先亮起来 → 立即返回 → 真正的启动在
+        daemon 线程里做; 页面靠 `hunter_starting` 显示"启动中/哪一步"。
+
+        ⚠️⚠️ 必须在**两道闸(op_lock + 账号锁)之前**就把启动态亮起来
+        (2026-11-20 线上「点开始打怪没反应」):
+        以前 `_hunter_start` 挂在 `action()` 里, 而 `action()` 要先过
+        `with self.op_lock:` —— 后台一轮同步(login.init 40~60 秒 + 十几条
+        watcher)会把它整段挡在后面; 拿到 op_lock 之后还要抢账号锁
+        (`account_lock_retry(timeout=12)`, 而轮询线程自己也持有它)。
+        实测: 点打怪后 **70 秒没有任何响应**, `hunter_starting` 一直是 False,
+        页面看着就是"点了没反应/一直启动中"。
+        ⇒ 现在先把启动态置起来 + 起后台线程, **立刻返回**; 排队过闸的事交给
+        后台线程(它自己可以等)。
+        """
+        with self.lock:
+            already = getattr(self, "_hunter_starting", False)
+        if already:
+            with self.lock:
+                stage = getattr(self, "_hunter_stage", "") or "准备中"
+            return {"ok": True, "starting": True, "stage": stage,
+                    "note": "打怪正在启动中(%s)，请稍候" % stage}
+        self._set_hunter_starting(True)
+        with self.lock:
+            self._hunter_starting_at = time.time()
+            self._hunter_bg_started = True      # 后台线程真的起来了
+        self._set_hunter_stage("准备中")
+        threading.Thread(target=self._hunter_start_bg, args=(dict(body or {}),),
+                         name="cok-hunter-start", daemon=True).start()
+        return {"ok": True, "starting": True, "stage": "准备中",
+                "note": "已开始启动打怪，启动完成后会自动开始"}
+
+    def _hunter_start_impl_gate(self):
+        """启动打怪前的两道闸(op_lock → 账号锁), **带超时、不无限等**。
+
+        这是 `_hunter_start` 原来在 `action()` 里排队过的那两道闸, 现在挪到
+        后台线程里, 并改成有界等待:
+
+          * `op_lock`: 后台一轮同步(login.init 40~60 秒 + 十几条 watcher)会占着它。
+            无超时地等 = 用户点完打怪 70 秒没反应(线上实测)。
+          * 账号锁: 轮询线程自己也持有它, 无超时 = 等到它整轮结束。
+
+        返回 (ok, note):
+          ok=False 时调用方直接把原因写到启动态/日志里 —— **不能静默失败**,
+          否则用户看到的就是"点了没反应"。
+          ok=True 时账号锁**已经被本线程持有**, 要在整个打怪生命周期里一直
+          握着(由 `_release_hunter_lock()` 归还)。
+        """
+        # 1) op_lock: 最多等 20 秒
+        if not self.op_lock.acquire(timeout=20.0):
+            return False, ("后台正在同步游戏数据, 20 秒内没能开始启动打怪。"
+                           "等它同步完再点一次「开始打怪」即可(账号数据正常)")
+        # 2) 账号锁: 最多等 20 秒。
+        #    ⚠️ 用 `account_lock` + 手写超时(不能 `account_lock_retry`):
+        #    它是 `@contextlib.contextmanager`, 调用 `account_lock_retry(...)` 只拿到
+        #    一个 **generator 上下文对象** —— 真正的取锁发生在第一次 `__enter__`,
+        #    超时/异常在那里才抛。老写法 `try: ctx = account_lock_retry(...)` 根本
+        #    没取锁(except 分支永远是死代码), 随后 `ctx.__enter__()` 又把
+        #    AccountBusy 抛在 try 之外 ⇒ 后台线程静默死掉, 页面只剩"启动中"闪一下。
+        #    (2026-11-20 线上实测: 打怪就是这样"点了没反应"的。)
+        lk = self._lock_key()
+        ctx = cok_client.account_lock(timeout=20.0, purpose="auto-hunt", key=lk)
+        try:
+            ctx.__enter__()
+        except cok_client.AccountBusy as e:
+            self.op_lock.release()
+            holder = cok_client.account_holder(lk)
+            if "auto-hunt" in holder or "hunter" in holder:
+                return False, ("自动打怪正在运行(账号被占用), 请先点「停止打怪」"
+                               "再重新开始")
+            return False, ("账号正被别的任务占用(%s), 等它结束后再开打怪"
+                           % (holder or str(e)[:80]))
+        except Exception:  # noqa: BLE001
+            self.op_lock.release()
+            raise
+        # 拿到了: 放掉 op_lock(后续启动流程靠账号锁, 不需要它)
+        self.op_lock.release()
+        # 把 ctx 挂到引擎上, 供 _hunter_start_impl 取走并存进 self._hunter_lock
+        self._gate_lock_ctx = ctx
+        # ⚠️⚠️ **当场就登记到 `self._hunter_lock`**(2026-11-21 线上根因):
+        # 拿锁的是这个 gate, 所以登记也必须在这里 —— 后面从 gate 到
+        # "猎人线程真的起来"之间有 5 条提前 return(体力不足 / 没有空闲兵 /
+        # 账号解析失败 / 游戏 App 还在线 …), 任何一条命中都会
+        # "拿了锁却既没登记也没归还" ⇒ 账号被永久锁死。
+        # 登记之后, `_hunter_start_impl` 的 finally 就能统一归还。
+        self._hunter_lock = ctx
+        return True, lk
+
+    def _hunter_start_bg(self, body):
+        """真正的打怪启动(后台线程)。任何异常都要把启动态收掉。
+
+        返回 {"ok": False, ...} 的提前退出(体力不够/没有空闲兵/拿不到锁等)
+        也必须收掉"启动中", 否则页面会一直转圈 —— 这正是用户看到的
+        「点了开始打怪, 一直显示启动中」。
+        """
+        res = None
+        try:
+            res = self._hunter_start_impl(body)
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            _quiet(e, "启动自动打怪")
+            try:
+                print("[hunt] 启动打怪异常: %r\n%s"
+                      % (e, traceback.format_exc()), flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+            self._set_hunter_stage("启动失败: %s" % str(e)[:120])
+            self._set_hunter_starting(False)
+            with self.lock:
+                self.last_error = "启动打怪失败: %s" % str(e)[:160]
+            return
+        ok = bool(isinstance(res, dict) and res.get("ok"))
+        try:
+            print("[hunt] 启动流程结束 ok=%s res=%s" % (ok, res), flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        # 把失败原因留下来: 页面除了"启动中"消失, 还要看到**为什么没起来**
+        if not ok:
+            why = ""
+            if isinstance(res, dict):
+                why = str(res.get("error") or res.get("note") or "").strip()
+            self._set_hunter_stage("")
+            # ⚠️⚠️ **2026-11-22 (RC-25)**: **用户主动取消**不是失败。
+            #    旧代码把 "打怪已被停止(启动还没完成)" 也写成
+            #    「启动打怪失败: ...」⇒ 用户自己点的停止, 页面却挂一条红色
+            #    报错, 而且**永久不消失**(直到下次成功启动才被清掉) ⇒
+            #    线上终验 `switch/切后体力可读` 直接判 FAIL。
+            #    ⇒ 取消: 不写 last_error, 清掉 hunt 上残留的 error,
+            #      只留一句中性的"已停止"。
+            if isinstance(res, dict) and res.get("cancelled"):
+                with self.lock:
+                    # ⚠️ `last_error` 的初值是 **None**(不是 "") ⇒ 必须 str() 兜住,
+                    #    否则 `None.startswith` 直接 AttributeError(线上实测:
+                    #    2026-11-22 09:35:40 / 09:42:34 各一次 Traceback)。
+                    if str(self.last_error or "").startswith("启动打怪失败"):
+                        self.last_error = ""
+                    h = dict(getattr(self, "hunt", None) or {})
+                    if h.get("error"):
+                        h.pop("error", None)
+                        self.hunt = h
+                    if not getattr(self, "hunter", None):
+                        self.hunter = {"running": False, "note": "已停止"}
+                self._set_hunter_starting(False)
+                return
+            with self.lock:
+                self.last_error = ("启动打怪失败: " + why) if why else "启动打怪失败"
+                # 顺便把这条原因挂到 hunt 上, 页面原地就能看见
+                h = dict(getattr(self, "hunt", None) or {})
+                h["error"] = self.last_error
+                self.hunt = h
+                # hunter 上没有 running 时, 启动态一收页面就只剩"未开启",
+                # 用户根本看不到失败原因 —— 直接写进 hunter, 页面原地显示。
+                if not getattr(self, "hunter", None):
+                    self.hunter = {"running": False,
+                                   "note": "启动失败",
+                                   "error": self.last_error}
+            self._set_hunter_starting(False)
+            return
+        self._set_hunter_stage("")
+        self._set_hunter_starting(False)
+
+    def _hunter_start_impl(self, body):
+        """开打怪(外层): **保证账号锁一定会归还**。
+
+        ⚠️⚠️ 2026-11-21 线上根因修复: 原来 `_hunter_start_impl_gate()` 先拿到
+        跨进程账号锁, 再往下走到 `self._hunter_lock = gate_lock` 才登记到引擎
+        名下 —— 中间夹着 **5 条提前 return**(体力不足 / 没有空闲兵 / 账号解析
+        失败 / 游戏 App 还在线 …)。任何一条命中, 结果就是
+        **"锁拿到了, 既没登记也没归还"** ⇒ 账号被永久标记成
+        `auto-hunt 占用` ⇒
+
+            * 网页轮询每轮都被跳过(`账号正被占用(同账号只允许一个连接)`)
+              ⇒ 该号 `last_ok_poll` 永远是 0
+            * 体力读不到(页面显示"读取失败")
+            * 保护罩剩余时间/槽位全空
+            * 拉背包被拒("账号正被任务占用(auto-hunt)")
+            * 点"开始打怪"报"自动打怪正在运行(账号被占用)" —— 其实根本没人在跑
+
+        而"开始打怪"失败最常见的触发条件恰恰就是**体力不足**(第 1 条 return),
+        于是用户越点越坏, 账号再也回不来。
+
+        ⇒ 现在: 锁在拿到手的**当场**就登记到引擎名下(见内层函数), 外层用
+        finally 保证"猎人没真正跑起来"时一定归还。
+        """
+        try:
+            return self._hunter_start_impl_inner(body)
+        finally:
+            with self.lock:
+                started = bool(getattr(self, "_hunter_thread_started", False))
+                # ⚠️ 2026-11-22: 启动窗口关掉 —— 之后别人才可以动猎人连接
+                self._hunter_starting_active = False
+            if not started:
+                self._release_hunter_lock()
+
+    def _hunter_start_impl_inner(self, body):
+        """开启自动打怪循环(真正的实现, 由 _hunter_start_bg 调用)。"""
+        # ⚠️ 2026-11-22: 标记"启动流程进行中" —— 这条窗口内**别人不许关猎人连接**
+        #    (轮询线程的 _close_stale_hunter_client / 断开连接的 _close_leftover_clients
+        #    都会检查这个标志)。线上实录: 2026-11-21 20:36:14、
+        #    2026-11-22 08:26:33 两次「读兵种库存失败: [Errno 9] Bad file descriptor」。
+        with self.lock:
+            self._hunter_starting_active = True
+            self._hunter_cancel_note = ""
+            # ⚠️⚠️ **2026-11-22 (RC-19 收尾·第二轮)**: 清掉**上一轮失败留下的
+            #    dict 形态**(`{"running": False, "note": "启动失败", ...}`)。
+            #    它是「上一轮」的残留, 会让"启动中"被误判成「本来就没在跑」
+            #    (见 `_hunter_stop`) ⇒ 用户点停止时启动照跑 ⇒ 连接被别的
+            #    连接抢走 ⇒ 读库存时 socket 已死 ⇒ sendall/EBADF。
+            if isinstance(getattr(self, "hunter", None), dict):
+                self.hunter = None
+        # ⚠️ 先过两道闸(op_lock → 账号锁), **带超时**:
+        # 这两道闸以前在 `action()` 里(HTTP 请求线程)排, 后台一轮同步
+        # (login.init 40~60s + 十几条 watcher)会把打怪请求挡上 70 秒,
+        # 页面看着就是"点开始打怪没反应"(2026-11-20 线上实测)。
+        # 现在启动态已经先亮起来了, 这里慢慢等也不影响页面反馈。
+        self._set_hunter_stage("排队等后台同步结束")
+        gate_lock = None
+        gate_ok, gate_note = self._hunter_start_impl_gate()
+        if not gate_ok:
+            self._set_hunter_starting(False)
+            return {"ok": False, "error": gate_note}
+        # gate 成功后已经 __enter__ 了账号锁: 这里拿到的是那个 ctx 对象,
+        # 交给 _release_hunter_lock() 在打怪结束时归还。
+        try:
+            gate_lock = self._gate_lock_ctx
+            self._gate_lock_ctx = None
+        except AttributeError:  # noqa: BLE001
+            gate_lock = None
+        # "猎人线程有没有真的起来" —— 外层 finally 靠它决定要不要归还账号锁
+        self._hunter_thread_started = False
+        # ⚠️ 锁已在 `_hunter_start_impl_gate()` 里当场登记到 `self._hunter_lock`
+        # (见那里 2026-11-21 的根因注释), 这里不再重复赋值。
+        self._set_hunter_stage("准备中")
+        # ⚠️⚠️ 这两行必须是 `_hunter_start_impl` 的**第一句**:
+        #   1) 启动态由本线程自己接管(它是"启动中"的唯一归属), 后面任何
+        #      成功/失败分支都自己负责收掉 —— 老写法让 bg 外层收, 结果
+        #      别的路径(重复点击/探测)把启动态误清了, 这里就显示成"排队中"
+        #      永远转圈(2026-11-20 线上: 一次点完 30 秒都停在"排队等后台同步")。
+        #   2) 后台线程确认自己跑起来了 —— 外层不能"刚返回就收启动态"。
+        self._hunter_bg_started = False
+        print("[hunt] impl 开始 body=%s" % (dict(body or {}),), flush=True)
+        # ⚠️ **必须先收掉本次的启动态**, 再判断"是不是已经有猎人在跑" ——
+        # 启动态本身就是 `_hunter_active()` 的第一个判据, 不减掉的话
+        # 自己把自己认成"已有猎人", 于是第一次点打怪就必然失败:
+        # `self.hunter` 还是 None ⇒ AttributeError(2026-11-20 线上实测)。
+        # 收掉之后下面该报错照样报(真在跑的猎人走 state.running 那条)。
+        self._set_hunter_starting(False)
         if self._hunter_active():
             # ⚠️ 已经有猎人在跑时**先把它停掉**(而不是直接报错)——
             #    旧猎人线程如果还活着, 会出现**两个猎人同时打怪**,
             #    体力几分钟能掉几百点(实测烧掉 574 点 = 57 只怪)。
+            old = self.hunter
             try:
-                self.hunter.stop("被新的打怪请求替换")
+                old.stop("被新的打怪请求替换")
             except Exception:  # noqa: BLE001
                 pass
             for _ in range(20):          # 等它真正退出(最多 4 秒)
-                if not self.hunter.state.get("running"):
+                try:
+                    if not old.state.get("running"):
+                        break
+                except Exception:  # noqa: BLE001
                     break
                 time.sleep(0.2)
             try:
@@ -4055,15 +4758,17 @@ class Engine(object):
         # 没给编成 -> **按库存自动搭配**: 每队可含多个兵种(同类),
         # 数量 = min(每队兵数, 该兵当前可用量); 库存不够就按库存摊薄每队人数。
         plan = None
-        if not squad_spec:
-            plan = self._auto_squad_spec(num, squads, mix)
-            squad_spec = plan.get("spec")
-            if not squad_spec:
-                return {"ok": False,
-                        "error": "没有有空闲兵的兵种(全在治疗中?), 或库存不足"}
+        # ⚠️⚠️ **编成必须在连接建好之后再算**(2026-11-21 修):
+        # 读兵种库存要走游戏服连接, 而这一段原来跑在**建连之前** ——
+        # 那时 `self.daemon.client` 常常是 None(刚重启/刚切号/轮询还没跑起来/
+        # 账号被按住离线) ⇒ read_march 抛异常被吞成 army=[] ⇒
+        # 报"没有有空闲兵的兵种(全在治疗中?), 或库存不足" ⇒
+        # **点「开始打怪」必然失败**, 而且报错完全指错方向。
+        # 现在: 先把猎人连接建好, 再用它读库存、算编成(见 hunter_client=cl 之后)。
         # 先声明账号交接，再停止 App/关闭网页连接。此时猎人尚未置 running，
         # 但后台轮询和推送监听必须已开始让路。
-        self._set_hunter_starting(True)
+        # (启动态已在 _hunter_start 入口置好; 这里不重复置, 只补时间戳)
+        self._set_hunter_stage("停掉游戏 App、让出连接")
         # 先把 App 停掉: 同账号只允许一个连接, 不停会被服务端互踢
         stopped = self.stop_app()
         # ⚠️ 这里**必须等 App 真的让出连接**(2026-11-17)。
@@ -4118,19 +4823,14 @@ class Engine(object):
         # 用户看到的就是"开了自动喝药水但一直没喝"。锁是"防并发烧号"的护栏,
         # 不应该把唯一那条能自救的路堵死; 真被别的任务占着时猎人跑不起来,
         # 也会自己退出(建连会被服务端踢), 有兜底。
+        # ⚠️ 账号锁**已经在 `_hunter_start_impl_gate()` 里拿到了**(带 20 秒超时),
+        #    这里不再重复抢 —— 重复抢会"自己等自己"(账号锁不可重入),
+        #    表现就是打怪永远起不来。
+        #    拿不到的情形由 gate 自己处理(直接返回可读原因, 不静默)。
+        # 账号锁已在 `_hunter_start_impl` 里当场登记到 `self._hunter_lock`
+        # (见那里 2026-11-21 的根因注释), 这里不再重复赋值。
+        self._set_hunter_stage("已连上，正在编组")
         lock_note = ""
-        try:
-            lock_ctx = cok_client.account_lock_retry(timeout=12.0,
-                                                     purpose="auto-hunt",
-                                                     key=self._lock_key())
-            lock_ctx.__enter__()
-        except cok_client.AccountBusy as e:
-            if not auto_ok:
-                self._set_hunter_starting(False)
-                return {"ok": False, "error": str(e)}
-            lock_ctx = None
-            lock_note = "｜账号锁被占用, 已强制启动(可能会和别的任务互踢)"
-        self._hunter_lock = lock_ctx
         # ⚠️ **先把网页自己的连接断掉**再连猎人的那条。
         # 同账号只允许一个连接, 两个并存时服务端会随机踢掉一个 ->
         # 表现为"点打怪后十几分钟没有任何动作, 最后报连接被服务端关闭"。
@@ -4140,14 +4840,60 @@ class Engine(object):
                 self._drop_daemon_client()
         except Exception:  # noqa: BLE001
             pass
+        self._set_hunter_stage("连接游戏服并编组出征")
         try:
             cl = self._hunter_open_client()
         except Exception as e:  # noqa: BLE001
             self._release_hunter_lock()
             self._set_hunter_starting(False)
+            # ⚠️ 2026-11-22 (RC-19 收尾): 建连途中被用户取消 ⇒ 连接被关 ⇒
+            #    建连抛 EBADF ⇒ 那**不是故障**, 是取消。
+            #    线上实录 2026-11-22 10:19:16:
+            #      「[hunt] 启动流程结束 ok=False
+            #        {'ok': False, 'error': '连接游戏服失败: [Errno 9] Bad file descriptor'}」
+            with self.lock:
+                cancelled = self._hunter_cancel_note
+            if cancelled:
+                return {"ok": False, "error": cancelled, "cancelled": True}
             return {"ok": False, "error": "连接游戏服失败: %s" % str(e)[:160]}
         with self.lock:
             self.hunter_client = cl
+
+        # ⚠️⚠️ 现在连接已经在手, 才开始读库存算编成(见上面那段注释)。
+        if not squad_spec:
+            # 启动途中被用户取消(停止打怪 / 断开连接) ⇒ 直接收摊, 别再往下走
+            with self.lock:
+                cancelled = self._hunter_cancel_note
+            if cancelled:
+                self._release_hunter_lock()
+                self._close_hunter_client()
+                self._set_hunter_starting(False)
+                # ⚠️⚠️ **2026-11-22 (RC-25)**: `cancelled: True` 是给上层的
+                #    **"这是用户主动取消, 不是失败"**的标记。
+                #    旧代码只回 {"error": cancelled}, `_hunter_start_bg` 把它
+                #    当成"启动失败" ⇒ 页面永久挂着
+                #    「启动打怪失败: 打怪已被停止(启动还没完成)」——
+                #    用户明明是自己点的停止, 却看到一条红色报错(线上终验
+                #    `switch/切后体力可读` 因此判 FAIL)。
+                return {"ok": False, "error": cancelled, "cancelled": True}
+            plan = self._auto_squad_spec(num, squads, mix, client=cl)
+            squad_spec = plan.get("spec")
+            if not squad_spec:
+                with self.lock:
+                    cancelled = self._hunter_cancel_note
+                # ⚠️ 2026-11-22 (RC-19 收尾): `_auto_squad_spec` 在**读库存
+                #    途中**被取消时, 会自己带上 `cancelled` 标记 ⇒ 这里也要认。
+                if not cancelled and plan.get("cancelled"):
+                    cancelled = str(plan.get("why") or "打怪已被停止(启动还没完成)")
+                # 失败要把锁和连接都还回去 —— 否则又是一次"锁泄漏"。
+                self._release_hunter_lock()
+                self._close_hunter_client()
+                self._set_hunter_starting(False)
+                return {"ok": False,
+                        "error": (cancelled or plan.get("why")
+                                  or "没有有空闲兵的兵种(全在治疗中?), 或库存不足"),
+                        # 取消 ⇒ 标记一下(见上面 RC-25 的说明)
+                        **({"cancelled": True} if cancelled else {})}
 
         # 打怪击杀数记进"任务达成明细"(只记累计击杀数, 不记明细)。
         # 用 state["kills"] 的**增量**记账: 每次事件都比上一次多出来的才算新击杀,
@@ -4214,6 +4960,21 @@ class Engine(object):
             self.hunter = hunter
             self.hunter_thread = threading.Thread(target=hunter.run, daemon=True)
             self.hunter_thread.start()
+            # 猎人线程真的起来了 ⇒ 账号锁**由它**负责归还(见上面的 emit 回调)
+            self._hunter_thread_started = True
+            # ⚠️⚠️ **2026-11-22**: **上一次启动失败**留下的 error 必须在这里清掉。
+            #    否则: 之前那次因为「兵都在治疗中」启动失败 → `self.hunt["error"]`
+            #    一直挂着; 后来兵回来了、打怪跑得好好的, 页面体力条旁边却还显示
+            #    「启动打怪失败: 没有有空闲兵的兵种」⇒ 看着像坏了。
+            #    (线上实测: 切号平移打怪后, 另一个号一直挂着上一轮的失败原因。)
+            h = dict(getattr(self, "hunt", None) or {})
+            if h.get("error"):
+                h.pop("error", None)
+                self.hunt = h
+        # 猎人已经在跑 => 启动流程结束, 收掉"启动中"遮罩
+        self._set_hunter_starting(False)
+        with self.lock:
+            self._hunter_stage = ""
         real_squads = len(squad_spec or [])
         # 每队人数 = 该队**所有兵种**人数之和(混编队是多种兵, 不能只看一个 "num")
         real_per = 0
@@ -4247,9 +5008,17 @@ class Engine(object):
                          "note": (plan or {}).get("note") or ""}}
 
     def _release_hunter_lock(self):
-        """释放自动打怪持有的跨进程账号锁。"""
+        """释放自动打怪持有的跨进程账号锁。
+
+        ⚠️ 两个来源都要看(2026-11-21): `_hunter_lock` 是"已登记到引擎名下"的
+        那把; `_gate_lock_ctx` 是"gate 刚拿到、还没被内层取走"的那把。
+        任何一条路径漏掉 ⇒ 账号被永久锁死(线上 2026-11-21 的故障根因)。
+        """
         lock = getattr(self, "_hunter_lock", None)
         self._hunter_lock = None
+        if lock is None:
+            lock = getattr(self, "_gate_lock_ctx", None)
+            self._gate_lock_ctx = None
         if lock is None:
             return
         try:
@@ -4272,8 +5041,68 @@ class Engine(object):
         """
         with self.lock:
             hunter = self.hunter
+            # ⚠️ 2026-11-22: **启动流程进行中**时 `self.hunter` 还是 None,
+            #    但连接已经建好、启动线程正拿着它读兵种库存。
+            #    以前这里直接早退「本来就没在跑」⇒ 用户点了停止, 启动照跑;
+            #    而别处(轮询线程的 `_close_stale_hunter_client`、断开连接的
+            #    `_close_leftover_clients`)会把这条连接掀掉 ⇒ 启动线程读库存时
+            #    `[Errno 9] Bad file descriptor` ⇒ 「点开始打怪失败」(线上实录)。
+            #    ⇒ 现在: 明确取消启动 + 关掉那条连接, 让它干净退出。
+            starting = bool(getattr(self, "_hunter_starting_active", False))
+            hc = self.hunter_client
+        # ⚠️⚠️⚠️ **2026-11-22 (RC-19 收尾·第二轮): 「启动中」优先于一切形态判断**。
+        #    `self.hunter` 有三种形态(None / AutoHunter 对象 / **上一轮失败留下的
+        #    dict**), 而**上一轮的 dict 残留**会让"启动中"这个状态被误判成
+        #    「本来就没在跑」⇒ 走下面的 dict 分支 ⇒
+        #      * **不设** `_hunter_cancel_note` ⇒ 启动线程不知道被取消了;
+        #      * **释放了启动流程正在用的账号锁** ⇒ 别的连接抢到锁 ⇒
+        #        服务端把猎人那条踢掉(同账号只留最新一条) ⇒ 启动线程读库存时
+        #        socket 已经死了 ⇒ `'NoneType' object has no attribute 'sendall'`
+        #        或 `[Errno 9] Bad file descriptor`。
+        #    线上实录(2026-11-22 10:15:01/10:15:08/10:15:15 连续三次):
+        #      「[hunt] 启动流程结束 ok=False res={'ok': False,
+        #        'error': "读兵种库存失败: 'NoneType' object has no attribute 'sendall'"}」
+        #    ⇒ 启动中 ⇒ **一律走取消分支**: 设取消标志 + 关连接 + 归还锁。
+        hunting = False
+        if hunter is not None and not isinstance(hunter, dict):
+            st = getattr(hunter, "state", None) or {}
+            hunting = bool(st.get("running"))
+        if starting and not hunting:
+            with self.lock:
+                self._hunter_cancel_note = "打怪已被停止(启动还没完成)"
+                self.hunter_client = None
+                # ⚠️ 2026-11-22 (RC-25): 用户主动停止 ⇒ 顺手把**上一轮**
+                #    残留的 "启动打怪失败: ..." 清掉, 别让用户看到一条
+                #    和当前操作无关的历史报错。
+                h = dict(getattr(self, "hunt", None) or {})
+                if h.get("error"):
+                    h.pop("error", None)
+                    self.hunt = h
+                # 上一轮失败留下的 dict 形态 ⇒ 顺手清掉, 免得下一轮又误判
+                if isinstance(self.hunter, dict):
+                    self.hunter = None
+            if hc is not None:
+                try:
+                    hc.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._release_hunter_lock()
+            self._set_hunter_starting(False)
+            return {"ok": True, "note": "已停止(启动还没完成)"}
         if not hunter:
             self._release_hunter_lock()
+            return {"ok": True, "note": "本来就没在跑"}
+        if isinstance(hunter, dict):
+            # ⚠️⚠️ **2026-11-21 线上根因**: 启动失败时 `self.hunter` 会被写成
+            # **状态字典**(见 `_hunter_start_bg`: {"running": False, "note": "启动失败"}),
+            # 它没有 `.stop()` 方法 —— 旧代码直接 `hunter.stop(...)` ⇒
+            # AttributeError ⇒ `/api/action` 整个 500 ⇒
+            # **「停止打怪」按钮完全失灵**, 用户的号从此停不下来。
+            # ⇒ 这种"猎人"本来就没在跑, 直接清掉并归还锁。
+            with self.lock:
+                self.hunter = None
+            self._release_hunter_lock()
+            self._set_hunter_starting(False)
             return {"ok": True, "note": "本来就没在跑"}
         hunter.stop("用户停止")
         try:
@@ -4302,12 +5131,22 @@ class Engine(object):
     def _hunter_state(self):
         with self.lock:
             hunter = self.hunter
+            starting = bool(getattr(self, "_hunter_starting", False))
+            stage = getattr(self, "_hunter_stage", "") or ""
+            started_at = getattr(self, "_hunter_starting_at", 0) or 0
         if not hunter:
-            return {"running": False, "note": "未开启"}
-        if isinstance(hunter, dict):
+            base = {"running": False, "note": "未开启"}
+        elif isinstance(hunter, dict):
             # 预览/测试用: 直接给状态字典
-            return dict(hunter)
-        return dict(hunter.state)
+            base = dict(hunter)
+        else:
+            base = dict(hunter.state)
+        # 启动态要能透出去: 网页的"启动中"遮罩/阶段文字全靠这两个字段
+        if starting:
+            base["starting"] = True
+            base["stage"] = stage or "准备中"
+            base["starting_for"] = int(time.time() - started_at) if started_at else 0
+        return base
 
     def _overview_summary(self):
         """给多账号总览用的紧凑摘要: 一屏看清每个号的关键态。
@@ -4353,6 +5192,10 @@ class Engine(object):
             "app_yield": bool(app_yield),
             "last_ok_poll": last_ok,
             "stale": stale,
+            # ⚠️ 2026-11-22: 这个号为什么不动(后台轮询关掉/手动断开/被踢退避/扫描占号)
+            #    —— 总览卡片直接显示它, 别让用户在总览上看到一堆"异常"却不知道原因。
+            "poll_paused": self._poll_paused_reason(),
+            "auto_poll": bool(self.settings.get("autoPoll", True)),
         }
 
     def _hunt_action_raw(self, body):
@@ -4738,7 +5581,7 @@ class Engine(object):
         # 服务端立刻把猎人那条踢掉(同账号只保留最新的一条),
         # 表现是"点停止打怪 → 猎人报连接被服务端关闭"。
         try:
-            if self.hunter and self.hunter.state.get("running"):
+            if self._hunter_active():
                 out["web"] = self._hunter_stop()
         except Exception as e:  # noqa: BLE001
             out["web"] = {"ok": False, "error": str(e)[:120]}
@@ -5025,6 +5868,38 @@ class Engine(object):
         # 否则里面的 _ensure_client 会立刻把连接又建回来。
         if act == "disconnect":
             return self.disconnect()
+        # ⚠️⚠️ **打怪的开启/停止必须在两道闸(op_lock + 账号锁)之前处理**
+        # (2026-11-20 线上「点开始打怪没反应 / 停止打怪也没反应」):
+        # 后台一轮同步(login.init 40~60 秒 + 十几条 watcher)会占着 op_lock,
+        # 而轮询线程自己也持有账号锁 —— 这两个按钮排在后面就是 70 秒无响应,
+        # HTTP 早就超时了, 页面看着"点了没反应"。
+        # 它们本质上都是"立刻受理、后台干活"(启动态/停线程都在锁外), 不该排队。
+        if act == "hunt" and str((body or {}).get("op") or "") in (
+                "auto-start", "auto-stop"):
+            op = str(body.get("op"))
+            if op == "auto-start":
+                return self._hunter_start(body)
+            res = self._hunter_stop(refresh=False)
+            # 停止后顺手把网页自己的连接接回来 + 回读体力(后台做, 不阻塞响应)
+            def _stop_tail():
+                try:
+                    lk = self._lock_key()
+                    with cok_client.account_lock_retry(timeout=12.0,
+                                                       purpose="web-action",
+                                                       key=lk):
+                        self._ensure_client()
+                        hunt = self._hunt_state()
+                        if hunt and not hunt.get("error"):
+                            with self.lock:
+                                self.hunt = hunt
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                threading.Thread(target=_stop_tail, daemon=True,
+                                 name="cok-hunt-stop-tail").start()
+            except Exception:  # noqa: BLE001
+                pass
+            return res
         # 拉背包(login.init, ~45 秒): 放后台线程跑, 请求线程立即返回。
         if act == "bag-refresh":
             if self._hunter_active():
@@ -5053,6 +5928,17 @@ class Engine(object):
                     with self.op_lock:
                         with cok_client.account_lock_retry(
                                 timeout=12.0, purpose="bag-refresh", key=lk):
+                            # ⚠️⚠️ **拉背包前必须重建连接**(2026-11-21 线上根因):
+                            #    服务端**只在登录后主动下发一次 init**(整包数据);
+                            #    在已经跑了很久的老连接上显式发 login.init,
+                            #    服务端**根本不理** ⇒ 白等满超时才失败
+                            #    (线上实测 122 秒后 "拉背包失败: 命令 login.init 无响应"),
+                            #    而且每轮自动拉背包都会再白等一次, 把整轮同步拖死。
+                            # ⇒ 先把老连接丢掉重新登录, 让服务端再发一次 init。
+                            try:
+                                self._drop_daemon_client()
+                            except Exception:  # noqa: BLE001
+                                pass
                             self._ensure_client()
                             if self.daemon.client is None:
                                 self.daemon.emit("bag_refreshed",
@@ -5643,65 +6529,130 @@ class Engine(object):
                         "claimed": r.get("claimed", 0), "failed": r.get("failed", 0),
                         "rewards": rewards, "fails": fails, "acted": acted,
                         "view": self._score_view()}
-            if sub == "list-buy":
-                # 读取积分商城所有可购买商品(供页面配置自动购买)
-                st = cok_scoremall.list_buyable(cli)
-                with self.lock:
-                    self.score_buyable = st if isinstance(st, dict) else {}
-                return {"ok": bool(st.get("ok")),
-                        "goods": st.get("goods") or [],
-                        "monthIntegral": st.get("monthIntegral"),
-                        "curStar": st.get("curStar"),
-                        "error": st.get("error"),
-                        "errorCode": st.get("errorCode"),
-                        "view": self._score_view()}
-            if sub == "buy":
-                # 手动购买单个商品
-                target_id = body.get("targetId")
-                if not target_id:
-                    return {"ok": False, "error": "缺少 targetId"}
-                num = int(body.get("num") or 1)
-                r = cok_scoremall.buy_item(cli, target_id, num=num, force_buy=int(body.get("forceBuy") or 0))
-                if r.get("ok"):
-                    self.daemon.emit("score_buy", {"note": "手动购买 %s" % target_id})
-                # 重读商城状态
-                try:
-                    st = cok_scoremall.list_buyable(cli)
+            if sub == "list-malls":
+                # 读取所有商城商品(供页面配置自动购买)
+                results = {}
+                for mid in cok_mall.MALLS:
+                    st = cok_mall.list_mall(cli, mid)
+                    results[mid] = st
                     with self.lock:
-                        self.score_buyable = st if isinstance(st, dict) else {}
+                        self.mall_states[mid] = st if isinstance(st, dict) else {}
+                return {"ok": True, "malls": results, "view": self._mall_view()}
+            if sub == "buy-mall":
+                # 手动购买单个商城商品
+                mall_id = body.get("mallId")
+                target_id = body.get("targetId")
+                if not mall_id or not target_id:
+                    return {"ok": False, "error": "缺少 mallId 或 targetId"}
+                num = int(body.get("num") or 1)
+                r = cok_mall.buy_mall_item(cli, mall_id, target_id, num=num,
+                                           force_buy=int(body.get("forceBuy") or 0))
+                if r.get("ok"):
+                    self.daemon.emit("mall_buy", {"note": "手动购买 mall %s target %s" % (mall_id, target_id)})
+                # 重读该商城状态
+                try:
+                    st = cok_mall.list_mall(cli, mall_id)
+                    with self.lock:
+                        self.mall_states[mall_id] = st if isinstance(st, dict) else {}
                 except Exception as e:
-                    _quiet(e, "积分商城购买后重读")
+                    _quiet(e, "商城购买后重读")
                 return {"ok": bool(r.get("ok")),
                         "errorCode": r.get("errorCode"),
                         "error": r.get("error"),
                         "errorText": self._err_text(r.get("errorCode")),
                         "goodsObj": r.get("goodsObj"),
                         "currObj": r.get("currObj"),
-                        "view": self._score_view()}
-            if sub == "set-auto-buy":
-                # 保存自动购买配置: [{targetId,name,period,maxPrice,num,enabled}]
-                items = body.get("items") or []
-                if not isinstance(items, list):
-                    return {"ok": False, "error": "items 必须是数组"}
-                clean = []
-                for it in items:
-                    tid = str(it.get("targetId") or "").strip()
-                    if not tid:
+                        "view": self._mall_view()}
+            if sub == "set-mall-auto-buy":
+                # 保存自动购买配置: {mallId: [{targetId,name,period,maxPrice,num,enabled}]}
+                cfg = body.get("config") or {}
+                if not isinstance(cfg, dict):
+                    return {"ok": False, "error": "config 必须是对象 {mallId: [items]}"}
+                clean = {}
+                for mid, items in cfg.items():
+                    if not isinstance(items, list):
                         continue
-                    clean.append({
-                        "targetId": tid,
-                        "name": str(it.get("name") or ""),
-                        "period": str(it.get("period") or "daily"),
-                        "maxPrice": it.get("maxPrice"),
-                        "num": int(it.get("num") or 1),
-                        "forceBuy": int(it.get("forceBuy") or 0),
-                        "enabled": bool(it.get("enabled", False)),
-                    })
-                self.settings["scoreAutoBuy"] = bool(body.get("enabled", False))
-                self.score_auto_buy = clean
-                return {"ok": True, "autoBuy": bool(self.settings.get("scoreAutoBuy")),
-                        "items": clean}
+                    clean_items = []
+                    for it in items:
+                        tid = str(it.get("targetId") or "").strip()
+                        if not tid:
+                            continue
+                        clean_items.append({
+                            "targetId": tid,
+                            "name": str(it.get("name") or ""),
+                            "period": str(it.get("period") or "daily"),
+                            "maxPrice": it.get("maxPrice"),
+                            "num": int(it.get("num") or 1),
+                            "forceBuy": int(it.get("forceBuy") or 0),
+                            "enabled": bool(it.get("enabled", False)),
+                        })
+                    clean[mid] = clean_items
+                self.mall_auto_buy = clean
+                return {"ok": True, "config": clean, "view": self._mall_view()}
             return {"ok": False, "error": "未知积分商城操作 %r" % sub}
+        if act == "mall":
+            # 商城统一接口: 读取/购买/配置自动购买
+            cli = self.daemon.client
+            if cli is None:
+                return {"ok": False, "error": "还没有连接游戏服"}
+            sub = body.get("op") or "read"
+            if sub == "list-malls":
+                results = {}
+                for mid in cok_mall.MALLS:
+                    st = cok_mall.list_mall(cli, mid)
+                    results[mid] = st
+                    with self.lock:
+                        self.mall_states[mid] = st if isinstance(st, dict) else {}
+                return {"ok": True, "malls": results, "view": self._mall_view()}
+            if sub == "buy-mall":
+                mall_id = body.get("mallId")
+                target_id = body.get("targetId")
+                if not mall_id or not target_id:
+                    return {"ok": False, "error": "缺少 mallId 或 targetId"}
+                num = int(body.get("num") or 1)
+                r = cok_mall.buy_mall_item(cli, mall_id, target_id, num=num,
+                                           force_buy=int(body.get("forceBuy") or 0))
+                if r.get("ok"):
+                    self.daemon.emit("mall_buy", {"note": "手动购买 mall %s target %s" % (mall_id, target_id)})
+                try:
+                    st = cok_mall.list_mall(cli, mall_id)
+                    with self.lock:
+                        self.mall_states[mall_id] = st if isinstance(st, dict) else {}
+                except Exception as e:
+                    _quiet(e, "商城购买后重读")
+                return {"ok": bool(r.get("ok")),
+                        "errorCode": r.get("errorCode"),
+                        "error": r.get("error"),
+                        "errorText": self._err_text(r.get("errorCode")),
+                        "goodsObj": r.get("goodsObj"),
+                        "currObj": r.get("currObj"),
+                        "view": self._mall_view()}
+            if sub == "set-mall-auto-buy":
+                cfg = body.get("config") or {}
+                if not isinstance(cfg, dict):
+                    return {"ok": False, "error": "config 必须是对象 {mallId: [items]}"}
+                clean = {}
+                for mid, items in cfg.items():
+                    if not isinstance(items, list):
+                        continue
+                    clean_items = []
+                    for it in items:
+                        tid = str(it.get("targetId") or "").strip()
+                        if not tid:
+                            continue
+                        clean_items.append({
+                            "targetId": tid,
+                            "name": str(it.get("name") or ""),
+                            "period": str(it.get("period") or "daily"),
+                            "maxPrice": it.get("maxPrice"),
+                            "num": int(it.get("num") or 1),
+                            "forceBuy": int(it.get("forceBuy") or 0),
+                            "enabled": bool(it.get("enabled", False)),
+                        })
+                    clean[mid] = clean_items
+                self.mall_auto_buy = clean
+                return {"ok": True, "config": clean, "view": self._mall_view()}
+            return {"ok": False, "error": "未知商城操作 %r" % sub}
         if act == "locate":
             return self._locate_action(body)
         if act == "refresh-now":
@@ -5840,7 +6791,7 @@ class Engine(object):
         if accounts.get_account(key) is None:
             return {"ok": False, "error": "账号库里没有这个账号: %s" % key}
         # 打怪是常驻连接且独占旧账号的锁, 切号会把它晾在半路 —— 先拦住。
-        if self.hunter and self.hunter.state.get("running"):
+        if self._hunter_active():
             return {"ok": False, "error": "自动打怪进行中, 请先停掉打怪再切换账号"}
         if key == accounts.get_active_key(owner=getattr(self, "owner", "") or None) \
                 and key == self.account_key:
@@ -5871,6 +6822,24 @@ class Engine(object):
                 self.gold = None
                 self.dock_state = {}
                 self.shield_state = {}
+                # ⚠️ 面板级状态也必须清(2026-11-21 服务器实测): 不清的话
+                # 切到新号后 60~120 秒内, 页面显示的还是**上一个号**的联盟/
+                # 天空/福利/商城数据 —— 因为它们都有分钟级节流, 新号的第一轮
+                # 轮询往往落在节流窗口里, 于是旧数据一直挂着。
+                self.sky_state = {}
+                self.welfare_state = {}
+                self.score_state = {}
+                self.mall_states = {}
+                self.alliance_state = {}
+                self.alliance_error = ""
+                self.alliance_at = 0.0      # 节流清零 = 新号必拉
+                self.alliance_auto = {}
+                self.assist_panel = []
+                self.assist_panel_at = 0.0
+                self.assist_at = 0.0
+                self.task_stats = self._load_task_stats()
+                self.bag_snapshot = None
+                self._bag_auto_at = 0.0
             # 重新解析账号(切数据目录 + 定 key); 失败也不致命, 下一轮还会再试
             try:
                 self._ensure_account()
@@ -5969,8 +6938,7 @@ class Engine(object):
         key = str((body or {}).get("key") or "").strip()
         if not key:
             return {"ok": False, "error": "缺少账号 key"}
-        if key == self.account_key and (self.hunter
-                                        and self.hunter.state.get("running")):
+        if key == self.account_key and self._hunter_active():
             return {"ok": False, "error": "该账号正在打怪, 请先停掉再删除"}
         ok = accounts.remove_account(key, owner=getattr(self, "owner", "") or None)
         # 删的是当前 active, 把指针让给剩下的任意一个
@@ -6334,8 +7302,24 @@ class Engine(object):
         # 真正的清理由扫描器自己的 finally 负责。
         done = int(meta.get("requests_done") or 0)
         total = int(meta.get("requests_total") or 0)
+        # ⚠️⚠️ 2026-11-22 交互修复: `meta.scanning` 要等扫描器**第一次进度落盘**
+        #   才写(见 `_scan_holds_account` 处注释)—— 扫描刚起来的几十秒里它一直是
+        #   False。只认它 ⇒ 页面点完扫描后几十秒内, "扫描中"按钮不置灰、"停止"
+        #   不高亮, 用户以为"点了没反应"。
+        #   pid 和账号锁却是**启动即拿**: 扫描器一起来就持 `scan-world` 账号锁。
+        #   ⇒ 用"锁持有者"这个不滞后的权威信号兜底, 让 running 立刻为真。
+        #   ⚠️ 只在进程**还活着**时才探锁: running 本就要求 alive, 进程没了就不必
+        #     每轮给锁文件做一次 flock 系统调用(常规轮询里绝大多数时候没在扫)。
+        #   启动宽限窗口内直接按"运行中"显示(见 __init__ 处说明), 这段连锁都不用探。
+        starting = time.time() < getattr(self, "_scan_starting_until", 0)
+        holds = False
+        if alive and not meta.get("scanning") and not starting:
+            try:
+                holds = self._scan_holds_account()
+            except Exception:  # noqa: BLE001
+                holds = False
         return {
-            "running": bool(alive and meta.get("scanning")),
+            "running": bool(alive and (meta.get("scanning") or holds or starting)),
             "pid": pid if alive else None,
             "requests_done": done,
             "requests_total": total,
@@ -6367,7 +7351,7 @@ class Engine(object):
         if st.get("running"):
             return {"ok": False, "error": "扫描已经在跑了 (pid %s)" % st.get("pid")}
         # 自动打怪是常驻连接, 会一直占着账号 —— 扫描起不来
-        if self.hunter and self.hunter.state.get("running"):
+        if self._hunter_active():
             return {"ok": False,
                     "error": "自动打怪正在占用账号连接, 请先停掉打怪再扫描"}
         body = body or {}
@@ -6433,13 +7417,25 @@ class Engine(object):
             "out": index_path, "account_key": ak, "lock_key": lk, "step": step,
             "resume": do_resume, "fresh": do_fresh, "radius": use_radius,
             "max_requests": maxreq, "delay": dly, "data_dir": data_dir,
+            # ⚠️⚠️ 2026-11-22 真因修复: 不传 serverId ⇒ 扫描器用默认 2223。
+            #   账号在 2218 区(如 351542128002216)时, world.get 全按 2223 查 ⇒
+            #   扫满整图(10201 次)却 0 玩家、连自坐标都记不到(self_point=None)⇒
+            #   导出报"索引里还没有玩家"。多账号多区服必须按**本账号**的区服扫。
+            "server_id": self._rally_server_id(),
         }
         # ⚠️ 启动方式是**可替换的接缝**: 桌面端 = 独立子进程(_spawn_scanner 默认实现);
         # 安卓端没有可执行的 python, 由 android_entry.py 注入"进程内线程"版本。
         res = self._spawn_scanner(params, bak)
-        if not (res or {}).get("ok"):
+        if (res or {}).get("ok"):
+            # 扫描器已 spawn(pid 已写), 但它要**等着拿账号锁**才真正开扫 ——
+            # 这几秒 `meta.scanning` 还没写、锁也还没持。撑开启动宽限窗口,
+            # 让页面这段时间就按"运行中"���示(按钮立刻置灰/停止高亮),
+            # 窗口内 + 进程还活着才算数(见 `_scan_status`)。
+            self._scan_starting_until = time.time() + 25.0
+        else:
             # 启动失败 -> 把刚才让出去的账号连接**还回去**,
             # 别让控制台为了一个没起来的扫描一直离线(下一轮轮询要等好几分钟)。
+            self._scan_starting_until = 0.0
             self._reconnect_account()
         return res
 
@@ -6468,6 +7464,10 @@ class Engine(object):
         if params.get("lock_key") and params["lock_key"] != params.get("account_key"):
             cmd += ["--lock-key", params["lock_key"]]
         cmd += ["--step", str(params["step"])]
+        # ⚠️ 区服 id 必须显式传: scan_world.py 的 --server 默认写死 2223,
+        #   不传 ⇒ 2218 区的号被按 2223 扫 ⇒ 扫满整图却 0 玩家(见 _scan_start 注释)。
+        if int(params.get("server_id") or 0) > 0:
+            cmd += ["--server", str(int(params["server_id"]))]
         if params.get("resume"):
             cmd.append("--resume")
         elif int(params.get("radius") or 0) > 0:
@@ -6558,23 +7558,38 @@ class Engine(object):
         """停止扫描(扫描器会保存断点, 之后可续扫)。"""
         pid = cok_map.read_scan_pid(self._pid_path())
         if not pid:
+            self._scan_starting_until = 0.0
             return {"ok": False, "error": "没有正在跑的扫描"}
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError as e:
             return {"ok": False, "error": "停止失败: %s" % str(e)[:100]}
+        # 停了就立刻退出启动宽限窗口, 别让它把"已停止"的扫描再显示成"运行中"。
+        self._scan_starting_until = 0.0
         return {"ok": True, "note": "已发停止信号, 断点已保存(之后可续扫)"}
 
     def _scan_history(self):
         """扫描历史(最近的在前)。"""
-        # 库优先：管理页/别的进程写进来的历史也要能看到
+        # 两边合并: 库里的和文件里的, 取并集(按 id 去重, 新的在前)。
+        # 之前"库优先"会漏掉只写进文件的记录; "文件优先"又会漏掉只进库的管理页操作。
+        runs_by_id = {}
+        # 文件那份先入(作为底)
+        try:
+            for r in cok_map.load_history(self._history_path()).get("runs") or []:
+                runs_by_id[str(r.get("id") or "")] = r
+        except Exception as e:
+            _quiet(e, "读取扫描历史文件")
+        # 库那份覆盖上来
         try:
             from_db = _store.account_state_get(self.account_key or "")
-            if isinstance(from_db, dict) and from_db.get("scan_history"):
-                return list(from_db["scan_history"])
+            if isinstance(from_db, dict):
+                for r in from_db.get("scan_history") or []:
+                    runs_by_id[str(r.get("id") or "")] = r
         except Exception as e:
-            _quiet(e, "落库")
-        return cok_map.load_history(self._history_path())
+            _quiet(e, "读取扫描历史库")
+        runs = list(runs_by_id.values())
+        runs.sort(key=lambda r: r.get("started_at") or 0, reverse=True)
+        return runs
     def _account_busy(self):
         """账号是不是被**别人**占着(本进程自己用不算)。"""
         try:
@@ -6717,6 +7732,18 @@ class EngineManager(object):
 
     不变量: **每个账号至多一个活跃引擎**。活跃引擎集合 =
         并行开启的账号(self.parallel) ∪ 当前查看账号(self.view_key)
+
+    ⚠️ **切换查看账号必须同时接管后台集合**, 否则"每个账号的自动打怪/自动守护"
+    只对新号生效, 旧号在切走后被 `_prune` 停掉 —— 用户看到的就是
+    「切到新号后打怪不动 / 新号正常旧号停了」。(2026-11-19 服务器实测:
+    view 从 A 切到 B 后 A 的引擎被停, A 上正在跑的打怪一起没了。)
+    现在由 `_switch_view_locked()` 统一做: 切之前把旧号留在并行集里,
+    于是旧号继续在**它自己的**账号上跑后台作业。
+
+    ⚠️⚠️ **打怪严格按账号隔离(2026-11-23)**: 切号**不会**给新号开打怪。
+    旧实现会把打怪"平移"到新号(对新号发 hunt/auto-start) ⇒ 用户在 A 号
+    开了自动打怪, 切到 B 号后 **B 号也自己开始打怪** ⇒ 「没有按账号隔离」。
+    ⇒ 切号只换 view 指针; 旧号的作业留在旧号上, 新号要打怪由用户自己开。
     用账号 key 索引, 从根上杜绝两个引擎抢同一个账号。
 
     - 查看引擎(view_engine): 页面当前正在看的那个账号的引擎, /api/state 等走它。
@@ -6966,6 +7993,54 @@ class EngineManager(object):
             return self._ensure(key)
 
     # ---- 账号级操作(管理器层, 影响全局注册表 / 运行集) ----
+    def _switch_view_locked(self, key):
+        """把 view_key 切到 key, 并**让旧号继续在后台跑**(持 self.lock)。
+
+        为什么不能在 set_view 里简单地只改 view_key:
+          `_prune()` 停掉"既不在并行集、也不是查看账号"的引擎, 于是被切走的
+          旧号连它上面的打怪/守护一起停 —— 这正是"切换账号后功能异常"的根因
+          (2026-11-19 服务器实测)。切号是"换一台看", 不是"把前一台关掉"。
+
+        返回: {"from": 旧号, "hunter": 旧号是否正在打怪}。
+        ⚠️ 这个"hunter"**只用于告诉调用方"旧号还在后台打怪"**(前端提示),
+        **绝不能**拿去给新号开打怪 —— 那就是跨账号串号(2026-11-23 修复)。
+        """
+        prev = self.view_key or ""
+        if key and accounts.get_account(key) is None:
+            return {}
+        # 旧号上的打怪还在跑 -> 把它留在并行集, 否则 _prune 会连根拔掉
+        try:
+            prev_eng = self.engines.get(prev) if prev else None
+            prev_hunter = getattr(prev_eng, "hunter", None) if prev_eng else None
+            # ⚠️ `self.hunter` 有两种形态: AutoHunter 对象(有 .state) 或
+            #    预览用的 dict(没有 .state)。旧代码直接 `.state.get(...)` ——
+            #    遇到 dict 就 AttributeError, 被 except 吞掉 ⇒ prev_hunting=False
+            #    ⇒ **旧号不会被留在并行集** ⇒ 它的打怪被 _prune 连根拔掉,
+            #    而账号锁可能已经泄漏 ⇒ 切号后一堆功能异常(2026-11-21 线上)。
+            if isinstance(prev_hunter, dict):
+                prev_hunting = bool(prev_hunter.get("running"))
+            else:
+                prev_hunting = bool(prev_hunter
+                                    and getattr(prev_hunter, "state", None)
+                                    and prev_hunter.state.get("running"))
+        except Exception:  # noqa: BLE001
+            prev_hunting = False
+        if prev and prev != key and prev_hunting:
+            self.parallel.add(prev)
+            try:
+                self._save_parallel()
+            except Exception as e:  # noqa: BLE001
+                _quiet(e, "记住并行账号")
+        self.view_key = key or ""
+        try:
+            if self.owner:
+                _store.kv_set("owner:%s" % self.owner, "view_key", self.view_key)
+        except Exception as e:  # noqa: BLE001
+            _quiet(e, "记住当前查看的账号")
+        self._ensure(self.view_key)
+        self._prune()
+        return {"from": prev, "hunter": prev_hunting}
+
     def set_view(self, key):
         """切换查看账号。key 必须已登记(或 "" 表示默认引擎)。"""
         if key and accounts.get_account(key) is None:
@@ -6979,18 +8054,9 @@ class EngineManager(object):
                     accounts.set_active_key(key, owner=getattr(self, "owner", "") or None)
                 except Exception:  # noqa: BLE001
                     pass
-            self.view_key = key or ""
-            # 记住"这个用户当前在看哪个号"：重启后要先回到同一个号上，
-            # 而不是跳回账号库里的第一个（那会让"我在看 3 号"变成"回到 1 号"）。
-            # 只在平台模式下写：单用户模式认 active 文件，别多一个真相。
-            try:
-                if self.owner:
-                    _store.kv_set("owner:%s" % self.owner, "view_key",
-                                  self.view_key)
-            except Exception as e:
-                _quiet(e, "记住当前查看的账号")
+            # 切号: 旧号留在后台并行集(若它正在打怪), 并记下"旧号还在打怪"这件事
+            carry = self._switch_view_locked(key or "")
             eng = self._ensure(self.view_key)
-            self._prune()
         # 切过去的引擎多半正卡在上一轮的睡眠里(ondemand 轮完就断开, 默认睡
         # interval 秒), 顶灯会显示"离线"。这里立刻催它同步一次, 否则页面要
         # 等到下一轮轮询才看到"已连接", 来回切换就显得不连贯。
@@ -6998,7 +8064,43 @@ class EngineManager(object):
             eng.sync_in_background()
         except Exception:  # noqa: BLE001
             pass
-        return {"ok": True, "view": self.view_key}
+        # 联盟面板强制重拉(2026-11-21 服务器实测): `_alliance_tick` 有 60 秒
+        # 节流, 而切号后新号第一轮轮询经常落在窗口里 -> 页面 60 秒内显示的是
+        # 上一个号的联盟数据(空的时候更明显: loaded=False 一直挂着)。
+        # 切号是"换一台看", 拉一次本号的联盟数据属于同步查看视图, 不是额外
+        # 写操作(只读 + 节流内部处理)。
+        def _refresh_alliance():
+            try:
+                eng._alliance_tick(force=True)
+            except Exception as e:  # noqa: BLE001
+                _quiet(e, "切号后拉联盟")
+        try:
+            threading.Thread(target=_refresh_alliance,
+                             name="cok-switch-alliance-%s" % (self.view_key or ""),
+                             daemon=True).start()
+        except Exception:  # noqa: BLE001
+            pass
+        # ⚠️⚠️ **2026-11-23 账号隔离修复: 切号**不再**给新号开打怪**。
+        #
+        # 旧行为(2026-11-19 引入): 切号时对**新号**发
+        # `{"action": "hunt", "op": "auto-start"}`, 把旧号的打怪"平移"过去。
+        # ⇒ 用户在 A 号开了自动打怪, 切到 B 号后 **B 号也自己开始打怪**
+        #   (而且用的是 B 号的默认编成, 不是 A 号的那套设置)
+        #   ⇒ 用户看到的正是「一个账号开启自动打怪后, 其他账号也开启了,
+        #     没有按账号隔离」。
+        #
+        # 现在: 打怪**严格绑账号** ——
+        #   * 旧号(A)如果正在打怪, 它已经被留在后台并行集里
+        #     (见 `_switch_view_locked`), 继续在**它自己**的账号上打, 不受影响;
+        #   * 新号(B)**不会**被自动开启打怪 —— 要打怪由用户自己点「开始打怪」。
+        #
+        # 返回里带上"仍在后台打怪的旧号 key"(background_hunt), 前端据此
+        # 给一句明确说明, 免得用户以为"打怪丢了"或"它跑到新号上了"。
+        bg_hunt = ""
+        if carry.get("hunter") and carry.get("from"):
+            bg_hunt = str(carry.get("from"))
+        return {"ok": True, "view": self.view_key,
+                "background_hunt": bg_hunt, "prev": carry.get("from") or ""}
 
     def set_parallel(self, key, on):
         """开/关某账号的后台并行运行。"""
@@ -7060,7 +8162,7 @@ class EngineManager(object):
             return {"ok": False, "error": "缺少账号 key"}
         with self.lock:
             eng = self.engines.get(key)
-            if eng and eng.hunter and eng.hunter.state.get("running"):
+            if _eng_hunting(eng):
                 return {"ok": False, "error": "该账号正在打怪, 请先停掉再删除"}
             self.parallel.discard(key)
             self.priorities.pop(key, None)
@@ -7126,6 +8228,29 @@ class EngineManager(object):
         return {"list": lst, "active": view, "view": view,
                 "parallel": sorted(parallel),
                 "running": sorted(k for k in running if k)}
+
+
+def _eng_hunting(eng):
+    """这个引擎是不是在打怪?
+
+    ⚠️ `self.hunter` 有三种形态(None / AutoHunter 对象 / 状态字典),
+    而且**假引擎**(测试里的 FakeEngine)可能根本没有 `_hunter_active`。
+    ⇒ 这里做一次统一兜底, 免得各处再各写一遍 `hunter.state.get(...)`
+    —— 那种写法碰到 dict 形态就 AttributeError(2026-11-21 线上 500 根因)。
+    """
+    if eng is None:
+        return False
+    fn = getattr(eng, "_hunter_active", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:  # noqa: BLE001
+            pass
+    h = getattr(eng, "hunter", None)
+    if isinstance(h, dict):
+        return bool(h.get("running"))
+    st = getattr(h, "state", None)
+    return bool(st and st.get("running"))
 
 
 class PlatformManager(object):

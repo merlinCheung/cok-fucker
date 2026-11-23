@@ -125,6 +125,24 @@ FIND_LIMIT_DAILY = 6
 STAMINA_COST = 9
 
 
+def _is_socket_gone_error(e):
+    """socket 已经被关掉了?(用户主动停止时的正常收尾)。
+
+    `OSError: [Errno 9] Bad file descriptor` / `ValueError: I/O operation on
+    closed file` —— 引擎在停打怪时把连接 close() 了, 猎人线程正好在读它。
+    这不是"连接被服务端踢掉", 不该触发重连。
+    """
+    if isinstance(e, OSError) and getattr(e, "errno", None) in (9, 32):
+        return True
+    m = str(e).lower()
+    # ⚠️ 2026-11-22: 连接被 close() 之后 `CokClient.sock` 会被置成 None,
+    #    之后再发包就会是 `AttributeError: 'NoneType' object has no attribute
+    #    'sendall'` —— 那是**同一种情况**(socket 没了), 也要认。
+    return ("bad file descriptor" in m or "closed file" in m
+            or "i/o operation on closed" in m
+            or ("'nonetype'" in m and "sendall" in m))
+
+
 def _is_fatal_conn_error(msg):
     """这个异常是不是"连接已经死了, 重试也没用"。
 
@@ -207,9 +225,28 @@ def _write(client, cmd, params, tries=3):
 
 
 def read_data(client):
-    """自动打怪设置快照。"""
+    """自动打怪设置快照。
+
+    ⚠️ 服务端的 `status` 字段偶尔返回 **list**(2026-11-21 服务器实测,
+    `autoQueue.status` 回一个数组而不是数字) —— 直接 int() 会 TypeError,
+    把整个猎人线程带崩(「猎人自己停了, traceback 只留一句 int() argument
+    must be ... not 'list'」)。这里统一把 status 归一到 int: 取第一个
+    能转 int 的元素, 否则当 0。
+    """
     r = client.call("autoQueue.data")
-    return r.get("__params__") or {}
+    p = r.get("__params__") or {}
+    st = p.get("status")
+    if isinstance(st, list):
+        v = 0
+        for x in st:
+            try:
+                v = int(x)
+                break
+            except (TypeError, ValueError):
+                continue
+        p = dict(p)
+        p["status"] = v
+    return p
 
 
 def read_autoqueue(client):
@@ -341,9 +378,23 @@ def read_stamina(client):
     cur = int((read_data(client) or {}).get("status") or 0)
     r = client.call("autoQueue.status", {"status": cur})
     p = r.get("__params__") or {}
+    # 兜底: 响应本身也可能带 list 形态的 status/stamina —— 一律归一成 int,
+    # 不允许脏类型流进 state(否则又会在 int() 处炸线程)。
+    def _int(v, dflt=0):
+        if isinstance(v, list):
+            for x in v:
+                try:
+                    return int(x)
+                except (TypeError, ValueError):
+                    continue
+            return dflt
+        try:
+            return int(v or dflt)
+        except (TypeError, ValueError):
+            return dflt
     return {
-        "stamina": int(p.get("stamina") or 0),
-        "lastStaminaTime": int(p.get("lastStaminaTime") or 0),
+        "stamina": _int(p.get("stamina")),
+        "lastStaminaTime": _int(p.get("lastStaminaTime")),
         "max": STAMINA_MAX,
         "status": int(p.get("status") or cur),
     }
@@ -370,7 +421,7 @@ def set_status(client, on):
             "lastStaminaTime": p.get("lastStaminaTime"), "status": p.get("status")}
 
 
-def read_march(client):
+def read_march(client, timeout=None, retries=1):
     """一次读到 **部队清单 + 每支在外部队的明细**。
 
     返回 {"army": [...], "all": [...], "marches": {uuid: 明细}}
@@ -391,8 +442,13 @@ def read_march(client):
         行军 14 秒 -> 到达 -> 战斗 -> 返程(**uuid 不变, st/et 刷成返程段**);
         部队到家后这一条才从 m 里消失, 同时 army[].march 归零、free 还原。
       ⇒ **uuid 不在 m 里 = 这支部队已经回家了**(不是"到达"就消失)。
+
+    ⚠️ `timeout`/`retries`: **新连接上的第一条业务请求会被服务端丢弃**
+      (2026-11-21 线上实测), 所以这里默认 retries=1(超时后重发一次)。
+      打怪启动那条路径传一个**短一点的 timeout**(12 秒)—— 这条命令正常
+      0.1 秒就回, 等满 30 秒纯属浪费(而且会把"启动中"拖到 1 分钟)。
     """
-    r = client.call("world.user.march")
+    r = client.call("world.user.march", retries=retries, timeout=timeout)
     p = r.get("__params__") or {}
     all_rows = []
     for a in (p.get("army") or []):
@@ -1033,6 +1089,17 @@ class AutoHunter(object):
             return None
         self.client = new_client
         self._fatal_streak = 0
+        # ⚠️⚠️ **2026-11-22 (RC-26)**: 重连成功后**必须清掉上一次异常的
+        #    traceback**。
+        #    `self.state` 每秒都被 `self._emit("tick", dict(self.state))`
+        #    **整份**打进日志, 而旧代码把 traceback 留在 state 里不删 ⇒
+        #    **一条断线异常被重复吐 150 次**:
+        #      * 日志体积 3 倍膨胀(线上实测 2.05MB/3.0MB = 68% 是同一个 traceback)
+        #      * "traceback 计数"这个健康度指标彻底失真(真实异常 1 次, 计数 149)
+        #      * 页面/安卓端还会一直显示上一轮的异常
+        #    ⇒ 断线已被自动处理(重连成功)就不该再挂着错误现场。
+        self.state.pop("traceback", None)
+        self.state.pop("error_kind", None)
         # 重连后队列状态还是有效的(服务端没变), 但"行军统计"可能已经过期,
         # 重新下一轮 army 再判断队伍是否回来。
         self.state["note"] = "已重连, 继续打怪"
@@ -1705,6 +1772,20 @@ class AutoHunter(object):
                 time.sleep(self._no_target_sleep())
             except Exception as e:  # noqa: BLE001
                 msg = str(e)
+                # ⚠️⚠️ **用户主动停止**时, 引擎会把猎人那条 socket 关掉
+                #    (`_hunter_stop` → `hunter_client.close()`), 而猎人线程
+                #    正好在读它 ⇒ 拿到 `OSError: [Errno 9] Bad file descriptor`。
+                #    这是**正常的收尾**, 不是故障:
+                #      * 不该记 traceback(页面会显示一条吓人的异常)
+                #      * 更不该走"连接死了→重连"分支 —— 重连会把刚让给用户的
+                #        账号**又抢回来**, 用户点了停止却又开始打怪。
+                if self.stop_flag or _is_socket_gone_error(e):
+                    self.state["note"] = "已停止"
+                    try:
+                        self._emit("stopped", {"note": "用户停止"})
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
                 self.state["note"] = "异常: %s" % msg[:120]
                 self._emit("error", {"error": msg[:200]})
                 # ⚠️ **把 traceback 记进 state**(2026-11-11 加):

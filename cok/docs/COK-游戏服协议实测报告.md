@@ -1090,6 +1090,73 @@ client.call("item.use", {"uuid": uuid, "num": TypedInt(1, SFS_INT)}, retries=1)
 没缓存到实例时自动拉一次背包（40~50 秒）→ 喝 → 计数减一 → 用完丢掉 uuid。
 喝药失败**不计入打怪 fails**。
 
+### 6.15 服务端版本对齐：登录成功但业务命令被**静默丢弃**（2026-11-19 实测）
+
+**症状**：登录成功、会话 id 正常下发、`cmd.ping` 有响应，但**所有业务命令回 0 字节**
+（网页控制台表现为「几个账号均显示异常」「命令 dailyQuest2025.data 无响应」）。
+
+**根因**：客户端 `appVersion` 与服务端版本不对齐。
+游戏服从 12.08.0 升到 **12.10.0**（登录响应里 `p.p.serverVersion` = 12.10.0），
+账号里的 `appVersion` 还停在 **12.06.0** ⇒ 服务端**照常接受登录并下发会话 id**
+（看着一切正常），但把会话**降级**：业务命令一律静默丢弃，只有纯明文心跳还有响应。
+
+实测三档：
+
+| appVersion | 结果 |
+|---|---|
+| 12.06.0 | 登录成功，业务命令全 0 字节（降级会话） |
+| 12.08.0 | 登录被拒 `E100103 ec=28` |
+| 12.10.0 | 全部正常 |
+
+**降级会话的指纹**：服务端会**主动推送 83 字节 `init` 帧**
+（`_push_cok_id_='init'`、`_cok_='401178000000'`），**真机收不到** —— 可用来确认会话被降级。
+
+**修复写法**：版本要落成「下限」而不是硬编码，单点定义、处处 clamp。
+
+```python
+# cok/core/cok_sfs.py —— 协议层唯一定义点
+MIN_APP_VERSION = "12.10.0"
+def ver_tuple(v): ...
+
+# cok/core/cok_client.py —— 构造时抬到下限
+if _ver_tuple(cur) < _ver_tuple(MIN_APP_VERSION):
+    self.account["appVersion"] = MIN_APP_VERSION
+
+# cok/core/cok_accounts.py —— 采集时也抬（否则旧值会被写回缓存）
+```
+
+配套要改：内置 `ACCOUNT` 模板、`cok/data/public-fields.json`（安卓 APK 的种子源）、
+`android-app/app/build.gradle` 里烘焙的模板、服务器 `cok/data/accounts/*.json`。
+`luaVersion` 保持原值即可（`release_12.06.0_25` 与 12.10.0 搭配实测可用）。
+
+**排查顺序**（这条能省掉一整天）：先比 `serverVersion` vs `appVersion`，
+再**只改这一个变量**重试（一次实验 30 秒定案）；**不要**先去查凭据 / 会话密钥 /
+帧格式 / IP 限流 —— 那些全查过一遍才排除，成本极高。
+
+### 6.16 压缩帧（flags 0x20）的三个坑（2026-11-19 实测）
+
+1. **zlib 头在载荷开头，不在帧头**。帧结构是 `flags(1) + length(2) + payload`，
+   zlib 的 CMF/FLG 是 **payload 的前两字节**。拿帧头去判（`head[:2]`）的话，
+   `head[0]` 是 flags，永远不等于 0x78 ⇒ 流式分支是**死代码**。
+2. **服务端的长度字段会失真**：大响应经常对不上 ⇒ 不能按长度读满，要**解到流自然结束**。
+3. **服务端的 adler32 校验和可能是错的**：实测下发 `6d650500`，实际算出 `7a65a11e`。
+   `zlib.decompress` 会因此报 `incorrect data check` ⇒ 必须用 **raw deflate
+   (`zlib.decompressobj(-15)`)**，它不校验 adler32。
+
+**第 4 个坑（最容易漏）**：裸 deflate 解码器**不消费 zlib 那 4 字节 adler32 尾巴**，
+那 4 个字节会被当成**下一帧的帧头** ⇒ 后面所有帧错位 ⇒ 表现为「改完反而全无响应」。
+必须自己丢掉它（`self._skip(4)`，尾巴在 `d.unused_data` 开头）。
+
+```python
+if flags & 0x20:
+    head2 = self._recv_exact(2)
+    if self._is_zlib_head(head2):
+        payload = self._read_zlib_stream()   # raw deflate, 解到 eof
+        self._skip(4)                       # ⚠️ adler32 尾巴要自己丢
+    else:
+        ...   # 心跳帧(flags=0xa8, 载荷 "Yv")等, 丢整帧继续
+```
+
 ## 7. 抓到的真实命令
 
 一次 200 秒会话内实证到的命令（请求 194 帧 / 响应 177 帧）：

@@ -1,0 +1,118 @@
+#!/usr/bin/expect -f
+# 上传本地 3 个游戏账号 JSON 到服务器并同步到 boss 名下
+set timeout 60
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+set local_acc_dir "/Users/a1234/workspace/me/cok/cok/data/accounts"
+set remote_tmp "/tmp/cok_sync_accounts"
+
+# 1. 先在服务器建临时目录
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+send "mkdir -p $remote_tmp\r"
+expect -re "root@.*# "
+send "exit\r"
+expect eof
+
+# 2. scp 3 个 .json (不带 .items.json) 到服务器
+spawn scp -P $port -o StrictHostKeyChecking=no \
+    $local_acc_dir/44056610002223.json \
+    $local_acc_dir/351542128002216.json \
+    $local_acc_dir/205603687002224.json \
+    $user@$host:$remote_tmp/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    eof { }
+}
+
+# 3. ssh 进服务器跑同步脚本
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*# "
+
+# 写同步脚本到服务器 (用 cat > file <<'EOF' 避免转义)
+send "cat > /tmp/sync_accounts.py <<'EOF'\r"
+expect -re "root@.*# "
+send "import json, os, sys, shutil\r"
+expect -re "root@.*# "
+send "sys.path.insert(0, '/root/cok-deploy/cok/core')\r"
+expect -re "root@.*# "
+send "import cok_platform\r"
+expect -re "root@.*# "
+send "cok_platform.init()\r"
+expect -re "root@.*# "
+send "boss = cok_platform.user_get('boss')\r"
+expect -re "root@.*# "
+send "if not boss:\r"
+expect -re "root@.*# "
+send "    print('ERROR: boss 用户不存在'); sys.exit(1)\r"
+expect -re "root@.*# "
+send "boss_uid = boss['uid']\r"
+expect -re "root@.*# "
+send "print('boss uid:', boss_uid)\r"
+expect -re "root@.*# "
+send "src_dir = '/tmp/cok_sync_accounts'\r"
+expect -re "root@.*# "
+send "dst_dir = '/root/cok-deploy/cok/data/accounts'\r"
+expect -re "root@.*# "
+send "os.makedirs(dst_dir, exist_ok=True)\r"
+expect -re "root@.*# "
+send "n_ok = n_fail = 0\r"
+expect -re "root@.*# "
+send "for name in os.listdir(src_dir):\r"
+expect -re "root@.*# "
+send "    if not name.endswith('.json'): continue\r"
+expect -re "root@.*# "
+send "    p = os.path.join(src_dir, name)\r"
+expect -re "root@.*# "
+send "    try:\r"
+expect -re "root@.*# "
+send "        a = json.load(open(p, encoding='utf-8'))\r"
+expect -re "root@.*# "
+send "        a['owner'] = boss_uid\r"
+expect -re "root@.*# "
+send "        dst = os.path.join(dst_dir, name)\r"
+expect -re "root@.*# "
+send "        json.dump(a, open(dst, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)\r"
+expect -re "root@.*# "
+send "        print('OK', a.get('gameUid'), 'pfId=', a.get('pfId'))\r"
+expect -re "root@.*# "
+send "        n_ok += 1\r"
+expect -re "root@.*# "
+send "    except Exception as e:\r"
+expect -re "root@.*# "
+send "        print('FAIL', name, e); n_fail += 1\r"
+expect -re "root@.*# "
+send "print('同步完成: ok=', n_ok, 'fail=', n_fail)\r"
+expect -re "root@.*# "
+send "EOF\r"
+expect -re "root@.*# "
+
+# 跑同步脚本
+send "python3 /tmp/sync_accounts.py\r"
+expect {
+    -re "同步完成:" { puts "\n===SYNC_DONE==="; exp_continue }
+    -re "root@.*# " { }
+    timeout { puts "同步脚本超时"; exit 2 }
+}
+
+# 验证
+send "python3 -c \"import sys; sys.path.insert(0,'/root/cok-deploy/cok/core'); import cok_accounts; a=cok_accounts.list_accounts(owner=boss_uid); print('BOSS 名下账号数:', len(a)); [print(x.get('gameUid'), x.get('pfId')) for x in a]\"\r"
+expect -re "root@.*# "
+
+send "rm -rf $remote_tmp\r"
+expect -re "root@.*# "
+send "exit\r"
+expect eof

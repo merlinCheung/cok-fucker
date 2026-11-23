@@ -1,0 +1,13 @@
+#!/usr/bin/expect -f
+set timeout 30
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762$$"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host "ls -la /www/server/panel/ 2>/dev/null; echo ===BT-PANEL===; ls /etc/init.d/ 2>/dev/null | grep -i bt; echo ===BT-INIT===; which bt; echo ===BT-BIN===; crontab -l 2>/dev/null | grep -i bt; echo ===BT-CRON===; ss -tlnp 2>/dev/null | grep -E ':8088|:8770|:80|:443' ; echo ===PORTS===; ls /www/wwwroot/ 2>/dev/null; echo ===WWWROOT==="
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    eof { }
+}
+expect eof

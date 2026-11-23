@@ -48,6 +48,8 @@ COMMANDS = {
     "sweep": ("扫背包", "tools/sweep_bag.py", []),
     "dump-bag": ("dump 背包", "tools/dump_bag.py", []),
     "seed-boss": ("把 boss-zone 灌进集结注册表", "tools/seed_boss_registry.py", []),
+    "pull-device": ("从真机一键抓取 COK 渠道账号", "core/cok_pull_device.py",
+                    []),
 }
 
 #: 前台常驻类子命令: 日志流式转发, Ctrl-C 一起停
@@ -185,7 +187,9 @@ def main(argv=None):
     desc, rel, default_args = entry
     if cmd in FOREGROUND:
         return _run_foreground(rel, rest)
-    return _run_subprocess(rel, default_args + _merge_flags(rest))
+    # 子命令实现需要带默认参数的, 用 _run_subprocess
+    # (默认参数拼在前, 用户传的覆盖之)
+    return _run_subprocess(rel, default_args + rest)
 
 
 if __name__ == "__main__":

@@ -48,6 +48,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8h12l2 13H4L6 8z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/></svg>
         <span>背包</span><span class="cnt" id="tabBagCnt" style="display:none"></span>
       </button>
+      <button class="navItem" data-tab="mall" id="tabMall">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h18v18H3z"/><path d="M3 9h18M9 3v18"/></svg>
+        <span>商城</span><span class="cnt" id="tabMallCnt" style="display:none"></span>
+      </button>
     </nav>
 
     <div class="navGroup">快捷跳转</div>
@@ -263,16 +267,6 @@
       <div id="scoreList"></div>
       <div class="hint" id="scoreHint">-</div>
       <div class="res" id="resScore">尚未操作</div>
-
-      <!-- 积分商城自动购买配置 -->
-      <div class="row" style="margin-top:10px;padding-top:8px;border-top:1px solid #333">
-        <h3 style="margin:0 0 6px 0;font-size:13px">自动购买(按勾选周期购买)</h3>
-        <label style="margin-right:12px"><input type="checkbox" id="chkScoreAutoBuy"> 开启自动购买</label>
-        <button id="btnScoreBuyRefresh" style="margin-left:auto">刷新商品</button>
-      </div>
-      <div id="scoreBuyList"></div>
-      <div class="hint" id="scoreBuyHint">-</div>
-      <div class="res" id="resScoreBuy">尚未操作</div>
     </div>
     <div class="card" id="cardAlliance">
       <div class="hd"><div class="hd-t"><h2>联盟</h2><span class="sub">科技树 / 任务板 / 捐献 / 使命</span></div><div class="hdTools"><span class="sumline" id="sumAlliance"></span><button class="fold" data-fold="cardAlliance" title="折叠/展开">－</button></div></div>
@@ -516,7 +510,20 @@
       <div class="res" id="resBag">尚未操作</div>
     </div>
   </div><!-- /paneBag -->
-  </main>
+
+  <!-- ===================== 商城(独立 Tab) ===================== -->
+  <div class="tabpane" id="paneMall" style="display:none">
+    <div class="card span2" id="cardMallAll">
+      <div class="hd"><div class="hd-t"><h2>商城</h2><span class="sub">mall.data 读取 + mall.buy 购买 · 每个商城独立卡片</span></div><div class="hdTools"><span class="sumline" id="sumMall"></span><button class="primary" id="btnMallRefreshAll">刷新所有商城</button></div></div>
+      <div id="mallCards"></div>
+      <div class="hint" id="mallHint">点「刷新所有商城」加载已知商城列表</div>
+      <div class="res" id="resMall">尚未操作</div>
+    </div>
+  </div><!-- /paneMall -->
+</main>
+</div><!-- /shell -->
+
+</main>
 </div><!-- /shell -->
 
 <!-- 审计日志与用户管理已移到 /admin(独立页面, 带筛选/分页/动作)。

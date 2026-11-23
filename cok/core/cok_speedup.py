@@ -112,6 +112,7 @@ def main():
     acct = cok_account.load_account()
     c = CokClient(account=acct, timeout=args.timeout)
     c.connect()
+    c.bin_handshake()
     c.login()
 
     init = grab_init(c)
