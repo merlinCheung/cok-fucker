@@ -458,6 +458,10 @@ document.addEventListener('click',(e)=>{
 
 /* ---------------- 侧栏导航: 看板 / 功能 ---------------- */
 const TAB_KEY='cokTab';
+// 当前 Tab: 决定主轮询走精简(dash/bag)还是完整(ops/mall)快照。
+// dash/bag 不显示 alliance/mall/sky/score/assist, 省掉它们能显著减小 /api/state。
+let CURRENT_TAB='dash';
+const FULL_TABS={ops:1, mall:1};   // 需要完整快照的 Tab
 const TAB_META={
   dash:{title:'看板', sub:'只读监控 · 事件流'},
   ops: {title:'功能', sub:'领奖 · 加速 · 打怪 · 扫描'},
@@ -488,6 +492,12 @@ function switchTab(name){
   closeNav();
   try{ localStorage.setItem(TAB_KEY,name); }catch(e){}
   window.scrollTo({top:0,behavior:'smooth'});
+  // 记录当前 Tab, 决定主轮询走精简还是完整快照。
+  const prev=CURRENT_TAB;
+  CURRENT_TAB=name;
+  // 切到需要完整数据的 Tab(功能/商城)时, 立刻补一轮完整快照 —— 别等下一轮,
+  // 否则 alliance/mall/sky/score/assist 卡片会空白一下。
+  if(FULL_TABS[name] && !FULL_TABS[prev]){ refresh(true); }
   // 背包 Tab: items 走按需 /api/bag, 打开时立刻拉一次(别干等下一轮)。
   if(name==='bag'){
     const bag=(S&&S.state&&S.state.bag)||{};
@@ -2307,7 +2317,10 @@ function renderEvents(st){
 async function refresh(silent){
   const myseq = ++REFRESH_SEQ;   // 顺序护栏: 领号, 旧响应回来晚了就丢
   let st=null;
-  try{ st=await api('/api/state'); }
+  // 看板/背包页不显示 alliance/mall/sky/score/assist ⇒ 走精简快照省带宽;
+  // 功能/商城页需要完整数据 ⇒ 不带 lean。
+  const lean=!FULL_TABS[CURRENT_TAB];
+  try{ st=await api('/api/state'+(lean?'?lean=1':'')); }
   catch(e){
     const dot=$('connDot'), txt=$('connText');
     if(dot){ dot.className='dot off'; txt.textContent='控制台无响应'; }

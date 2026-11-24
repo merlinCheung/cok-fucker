@@ -992,13 +992,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, {"error": "unauthorized"})
                 return
             m = self._manager()
-            key = (getattr(m, "owner", "") or "") + "|" + (getattr(m, "view_key", "") or "")
+            # lean=1: 看板/背包页的主轮询用精简快照(省掉 tab-only 的
+            # alliance/mall/sky/score/assist)。⚠️ 缓存 key **必须带 lean** ——
+            # 否则完整请求会命中精简缓存, 拿到缺字段的响应, 切 Tab 后卡片空白。
+            lean = (self._query().get("lean") or ["0"])[0] in ("1", "true", "yes")
+            key = ("%s|%s|lean=%d"
+                   % (getattr(m, "owner", "") or "",
+                      getattr(m, "view_key", "") or "", 1 if lean else 0))
             now = time.time()
             hit = _STATE_CACHE.get(key)
             if hit and now - hit[0] < _STATE_TTL:
                 self._send(200, hit[1])
                 return
-            snap = m.view_engine().snapshot()
+            snap = m.view_engine().snapshot(lean=lean)
             # 用管理器的账号视图覆盖单引擎的(带 running / parallel 标记;
             # 平台模式下**只有自己名下的账号**)
             try:

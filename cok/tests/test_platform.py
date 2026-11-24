@@ -119,7 +119,10 @@ class FakeEngine(object):
     def stop(self):
         self.running = False
 
-    def snapshot(self):
+    def snapshot(self, lean=False):
+        # lean 参数对齐真引擎 Engine.snapshot(lean=False)(阶段二 /api/state 瘦身):
+        # 路由会以 snapshot(lean=lean) 调用, 测试替身必须接受它, 否则 handler 抛
+        # TypeError、连接被关, 表现为 RemoteDisconnected。
         return {"connected": False, "online": False, "owner": self.owner}
 
     def accounts_summary(self):

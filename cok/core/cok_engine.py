@@ -3354,7 +3354,10 @@ class Engine(object):
                     pass
 
     # ---------- API ----------
-    def snapshot(self):
+    def snapshot(self, lean=False):
+        # lean=True: 省掉只在「功能/商城」Tab 用的几块(alliance/mall/sky/score/
+        # assist) —— 看板/背包页根本不显示它们。主轮询(dash/bag)走精简版省带宽,
+        # 切到对应 Tab 时前端再拉整份。dock/welfare 看板的概览/待办要用, 必须留。
         with self.lock:
             queues = []
             for q in (getattr(self.daemon, "queues", None) or []):
@@ -3376,7 +3379,7 @@ class Engine(object):
                     "endTime": q.get("endTime") or 0,
                     "running": bool(total > 0 and start > 0),
                 })
-            return {
+            out = {
                 "connected": self.connected,
                 "phase": self.phase,
                 # 用户主动断开: 前端据此把顶灯显示成"已断开"而非"连接异常"
@@ -3525,6 +3528,12 @@ class Engine(object):
                 },
                 "settings": dict(self.settings),
             }
+            if lean:
+                # 只在「功能/商城」Tab 显示的几块, 看板/背包页不渲染它们 ——
+                # 精简轮询里删掉即可, 切过去时前端拉整份补上(见 /api/state?lean=)。
+                for _k in ("alliance", "mall", "sky", "score", "assist"):
+                    out.pop(_k, None)
+            return out
 
     def _army_names(self):
         """兵种中文名(107xxx 系列)。缓存 —— 每次快照重算太浪费。"""
