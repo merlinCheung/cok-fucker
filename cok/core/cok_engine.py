@@ -17,6 +17,7 @@ if _os.path.isdir(_CORE) and _CORE not in _sys.path:
 import cok_paths  # noqa: E402
 import cok_store as _store  # noqa: E402   # 业务状态入库（配置/运行态/索引）
 import cok_identity as _identity  # noqa: E402   # 账号概念的唯一真相层
+import cok_tasks as _tasks  # noqa: E402   # 定时任务调度层（注册表/闸门/账本）
 from cok_errorlog import quiet as _quiet  # noqa: E402   # 异常留痕（替代 except: pass）
 from cok_paths import resource as _res  # noqa: E402
 from cok_paths import data_dir as _pkg_data_dir  # noqa: E402
@@ -167,6 +168,11 @@ def _load_names_shared():
         return _NAMES_CACHE
 
 
+# 进程启动即登记定时任务注册表(静态、无副作用)。fn 仍调用各 `_xxx_tick`,
+# 内部逻辑一行不改 —— 见 docs/SCHEDULER.md Phase 1 与 cok_tasks.py。
+_tasks.register_default_tasks()
+
+
 class Engine(object):
     """后台引擎: 轮询监控 + 收集 push + 执行写操作。"""
 
@@ -292,7 +298,10 @@ class Engine(object):
         # 商城状态: {mallId: {ok, goods, ...}}
         self.mall_states = {}
         # 商城自动购买配置: {mallId: [{targetId,name,period,maxPrice,num,enabled}]}
-        self.mall_auto_buy = {}
+        # 从 settings 恢复(DB 权威 + 文件兜底, 按账号隔离) —— 以前只存内存,
+        # 服务一重启(部署/回收)就丢, 表现为"勾选后刷新又变未勾选"。
+        self.mall_auto_buy = self._clean_mall_auto_buy(
+            self.settings.get("mallAutoBuy"))
         # 联盟(科技树/任务板/捐献/使命/商店)状态
         self.alliance_state = {}
         self.alliance_at = 0.0
@@ -336,6 +345,23 @@ class Engine(object):
         self.daemon.emit = emit
         self._stop = threading.Event()
         self._thread = None
+        # ── 定时任务"独立时钟"(Phase 2, 见 docs/SCHEDULER.md)──────────────
+        # 以前 _loop 睡满 interval(默认 300s)才醒一次 ⇒ 任务 = 轮询的尾巴:
+        # 打怪/扫描占用整轮期间任务全被连坐, 占用解除也要等下一整轮才补跑
+        # (线上实测 86 分钟商城静默)。现在 _loop 每 _loop_tick 秒醒一次,
+        # watchers 和每个任务**各记各的到期时刻**: 到期且账号空闲才连一次做掉,
+        # 账号被占用时只是"还没轮到", 占用一解除 ≤_loop_tick 秒就补上。
+        # 仍是**单线程、单连接、串行** —— 同账号只允许一条连接, 不引入第二条线程。
+        self._loop_tick = 10.0
+        # watchers(页面总览数据)下次到期时间戳; 0 = 立刻该拉。
+        self._watch_next = 0.0
+        # 每个任务 key -> 下次到期时间戳。到期才跑, 跑过才前移。
+        self._task_next = {}
+        # 某任务上次记过的"跳过原因", 抑制每 10s 一条的重复 skip 记录。
+        self._task_skip_reason = {}
+        # 诊断: 最近一次真正连游戏服做事(拉 watchers 或跑任务)的时间戳。
+        self._last_work_at = 0.0
+        # ───────────────────────────────────────────────────────────────────
 
     def _load_names(self):
         """id -> 中文名(道具/建筑/奖励/任务/队列类型/概览类型)。
@@ -460,6 +486,10 @@ class Engine(object):
         if self._settings_account_key != key:
             self._settings_account_key = key
             self.settings = self._load_settings()
+            # 商城定时购买配置按账号隔离: 换号时从新账号的 settings 重载,
+            # 否则内存里还留着上一个号的配置。
+            self.mall_auto_buy = self._clean_mall_auto_buy(
+                self.settings.get("mallAutoBuy"))
             self.automation_state = {"rules": {}}
             self.automation_history = self._load_automation_history()
             self.task_stats = self._load_task_stats()
@@ -875,7 +905,64 @@ class Engine(object):
         "huntMix": 1,
         "skyMinPower": 0,
         "dockMinResourceReserve": 0,
+        # 商城(独立 Tab)定时购买配置: {mallId: [{targetId,name,period,maxPrice,num,enabled}]}
+        # 以前只存在内存 self.mall_auto_buy, 服务一重启(部署/回收)就没了 ——
+        # 表现为"勾选启用后刷新页面又变回未勾选"。落进 settings(DB 权威 + 文件兜底,
+        # 按账号隔离)后跨重启保留。
+        "mallAutoBuy": {},
+        # 定时任务调度层(见 docs/SCHEDULER.md)用户可调项:
+        #   taskIntervalOverrides —— {taskKey: 秒} 覆盖某任务的检查间隔;
+        #   taskDisabled          —— 用户手动停用的任务 key 列表。
+        # 默认空 = 全部按注册表声明的间隔跑、都不停用。
+        "taskIntervalOverrides": {},
+        "taskDisabled": [],
     }
+
+    @staticmethod
+    def _clean_mall_auto_buy(cfg):
+        """把商城定时购买配置规整成统一结构, 保存与加载共用同一套清洗。
+
+        入参: {mallId: [{targetId,name,period,maxPrice,num,forceBuy,enabled}]}
+        非法 mallId / 缺 targetId 的条目直接丢弃, 不让脏数据进内存或落盘。
+        """
+        clean = {}
+        if not isinstance(cfg, dict):
+            return clean
+        for mid, items in cfg.items():
+            if not isinstance(items, list):
+                continue
+            clean_items = []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                tid = str(it.get("targetId") or "").strip()
+                if not tid:
+                    continue
+                try:
+                    num = int(it.get("num") or 1)
+                except (TypeError, ValueError):
+                    num = 1
+                try:
+                    force_buy = int(it.get("forceBuy") or 0)
+                except (TypeError, ValueError):
+                    force_buy = 0
+                max_price = it.get("maxPrice")
+                if max_price is not None:
+                    try:
+                        max_price = float(max_price)
+                    except (TypeError, ValueError):
+                        max_price = None
+                clean_items.append({
+                    "targetId": tid,
+                    "name": str(it.get("name") or ""),
+                    "period": str(it.get("period") or "daily"),
+                    "maxPrice": max_price,
+                    "num": max(1, num),
+                    "forceBuy": force_buy,
+                    "enabled": bool(it.get("enabled", False)),
+                })
+            clean[str(mid)] = clean_items
+        return clean
 
     AUTOMATION_RULES = (
         ("autoSign", "每日签到"),
@@ -1344,9 +1431,57 @@ class Engine(object):
                 "mode": self.settings.get("automationMode", "execute"),
                 "rules": rules, "history": list(reversed(self.automation_history[-80:])),
                 "alerts": self._automation_alerts(),
+                # 规则键 -> 显示名。看板的动作流水按 `rule` 键展示,需要把
+                # autoWelfare / dockAutoReward / mall_auto_buy 这种键翻成中文名。
+                # 覆盖两处来源:① AUTOMATION_RULES 那 12 条子开关;② 定时任务
+                # 注册表(含商城 mall_auto_buy —— 它不在 AUTOMATION_RULES 里,
+                # 不补上看板就只能显示裸 key)。纯只读,不影响 rules 的统计口径。
+                "labels": self._task_labels(),
+                # 定时任务的可运维视图(显示名/间隔/停用/周期/写),给看板任务设置区。
+                "tasks": self._scheduler_tasks(),
                 "policy": {k: self.settings.get(k) for k in (
                     "automationMaxFailures", "automationBackoffMinutes", "automationAlertLevel", "huntMinStamina",
                     "skyMinPower", "dockMinResourceReserve")}}
+
+    def _task_labels(self):
+        """规则键 -> 中文显示名,给看板的动作流水翻译 `rule` 键。
+
+        合并两处:① AUTOMATION_RULES 那 12 条子开关;② 定时任务注册表
+        (`cok_tasks.REGISTRY`,含商城 mall_auto_buy)。注册表后合并,保证
+        像 mall_auto_buy 这种只在注册表里的键也有名字。
+        """
+        labels = {key: label for key, label in self.AUTOMATION_RULES}
+        try:
+            for key, spec in _tasks.REGISTRY.items():
+                labels.setdefault(key, spec.label)
+        except Exception:  # noqa: BLE001
+            pass
+        return labels
+
+    def _scheduler_tasks(self):
+        """注册表里每个定时任务的"可运维"视图,给看板的任务设置区渲染。
+
+        纯只读: 显示名 / 生效间隔(含用户覆盖)/ 是否被用户停用 / 周期 / 是否写
+        操作。停用与间隔由 `set-task-config` 动作写回 settings。
+        """
+        disabled = self.settings.get("taskDisabled") or []
+        if not isinstance(disabled, (list, tuple, set)):
+            disabled = []
+        out = []
+        try:
+            for key, spec in _tasks.REGISTRY.items():
+                out.append({
+                    "key": key,
+                    "label": spec.label,
+                    "every": _tasks.task_interval(self, spec),
+                    "default_every": int(spec.every),
+                    "disabled": key in disabled,
+                    "period": spec.period,
+                    "write": bool(spec.write),
+                })
+        except Exception:  # noqa: BLE001
+            pass
+        return out
 
     def _record_manual_action(self, act, result):
         if act == "refresh-now":
@@ -1452,10 +1587,16 @@ class Engine(object):
 
         threading.Thread(target=run, name="cok-initial-sync", daemon=True).start()
 
-    def _poll_once(self):
+    def _poll_once(self, want_watch=True, due_specs=None):
         """跑一轮轮询: 连上 -> 拉全部 watcher -> 断开(ondemand 模式)。
 
         返回 (ok, note)。App 在线时让路, 不抢账号。
+
+        `want_watch` / `due_specs` 是 Phase 2 的"独立时钟"参数(见 docs/SCHEDULER.md):
+          * 默认 `want_watch=True, due_specs=None` ⇒ 拉全部 watcher + 跑全部任务,
+            与改造前**逐字节一致**(手动刷新 refresh_now / 初始同步都走默认)。
+          * 后台 _loop 按各自到期时刻传入: watcher 到期才 `want_watch=True`,
+            并只把"本跳到期的任务"放进 `due_specs`。
 
         **锁的分工(不要合并)**:
           op_lock —— 串行化"对游戏服的操作", 网络 I/O 全程持有
@@ -1489,7 +1630,8 @@ class Engine(object):
             try:
                 with cok_client.account_lock(timeout=0.0, purpose="web-poll",
                                              key=self._lock_key()):
-                    return self._poll_locked()
+                    return self._poll_locked(want_watch=want_watch,
+                                             due_specs=due_specs)
             except cok_client.AccountBusy as e:
                 # ⚠️ "账号正被占用" 不是故障(打怪时账号被独占是设计内的让路),
                 # 别写进 last_error —— 否则顶灯会误报"连接异常"。
@@ -1688,9 +1830,14 @@ class Engine(object):
         except Exception as e:
             _quiet(e, "落库")
 
-    def _poll_locked(self):
-        """已持有 op_lock 和跨进程账号锁, 真正去连游戏服拉数据。"""
+    def _poll_locked(self, want_watch=True, due_specs=None):
+        """已持有 op_lock 和跨进程账号锁, 真正去连游戏服拉数据。
 
+        Phase 2 独立时钟(见 docs/SCHEDULER.md):
+          * `want_watch=True` ⇒ 拉全部 watcher + 衍生读取(签到/开罩/背包/罩/体力)。
+          * `due_specs=None`  ⇒ 跑全部定时任务; 传列表则只跑那几个到期的。
+          默认值 (True, None) ⇒ 行为与改造前**逐字节一致**(手动刷新/初始同步走默认)。
+        """
         # ⚠️ 双保险: 账号已经被自动打怪/扫描占着就别碰连接。
         # (外层 _poll_once 已经判过一次, 这里再判一次是为了挡住
         #  "判完之后、真正连之前" 这段时间里猎人刚起来的竞态。)
@@ -1705,6 +1852,24 @@ class Engine(object):
             with self.lock:
                 self.connected = True
                 self.last_error = None
+        self._last_work_at = time.time()
+        if want_watch:
+            self._poll_watchers()
+        # 定时任务:改造前这里是一串手写的 `_safe_tick(self._xxx_tick)`,现在
+        # 改成遍历声明式注册表(顺序一致:港口→天空→福利→积分→商城→联盟→
+        # 领地→面板)。`run_task` 对非 managed 任务等价于老的 `_safe_tick(fn)`;
+        # 商城(managed)多走一道统一闸门,顺手修掉 P2(暂停时仍购买)。
+        # due_specs=None ⇒ 跑全部(与改造前一致); _loop 传入本跳到期的子集。
+        self._run_registry_tasks(due_specs)
+        self.phase = "空闲"
+        return True, "已刷新"
+
+    def _poll_watchers(self):
+        """拉全部 watcher + 衍生读取(签到/开罩/webhook/背包/保护罩/打野怪)。
+
+        已持有 op_lock + 跨进程账号锁 + 活连接。这段逻辑从旧 `_poll_locked`
+        原样抽出, **一行未改**, 只是让它能和定时任务各走各的时钟。
+        """
         # Publish each successful result as it arrives.  The watcher list has
         # overview first, so an optional task endpoint cannot keep a newly
         # imported account on an unusable blank screen.
@@ -1786,29 +1951,6 @@ class Engine(object):
             hunt = {"error": str(e)[:160]}
         with self.lock:
             self.hunt = hunt
-        # 港口(码头航海贸易): 顺带查一次, 并按设置做自动领取/自动分派
-        self.phase = "港口"
-        self._safe_tick(self._dock_tick)
-        # 天空之境(TheHeavens): 顺带查一次, 并按设置做自动领取/自动探索
-        self.phase = "天空之境"
-        self._safe_tick(self._sky_tick)
-        # 福利中心(每日好礼 / 龙之馈赠): 每天可领, 按设置自动领
-        self.phase = "福利中心"
-        self._safe_tick(self._welfare_tick)
-        # 积分商城: 积分任务奖励, 按设置自动领
-        self.phase = "积分商城"
-        self._safe_tick(self._score_tick)
-        # 商城: 自动购买(按用户勾选的商品、周期购买)
-        self.phase = "商城自动购买"
-        self._safe_tick(self._mall_tick)
-        # 联盟: 科技树/任务板/捐献/使命/商店(只读, 写操作由页面显式触发)
-        self._safe_tick(self._alliance_tick)
-        # 领地自动收取(定时结算已产出的资源, 无损)
-        self._safe_tick(self._assist_auto_tick)
-        # 「一键完成」面板清单(只读), 5 分钟刷一次就够
-        self._safe_tick(self._assist_panel_tick)
-        self.phase = "空闲"
-        return True, "已刷新"
 
     def _dock_tick(self, client=None):
         """港口定时检查: 读状态 -> 有可领的就一键领 -> 有空闲的就一键派。
@@ -1951,6 +2093,25 @@ class Engine(object):
         except Exception as e:  # noqa: BLE001
             print("[!] %s 失败: %s" % (name, str(e)[:160]))
             return None
+
+    def _run_registry_tasks(self, specs=None):
+        """按声明式注册表顺序跑一轮定时任务(轮询尾部调用)。
+
+        改造前这里是一串手写的 `_safe_tick(self._xxx_tick)`。现在顺序、异常
+        隔离都与改造前一致;唯一的新增语义是 managed 任务(商城)会先过
+        `cok_tasks.gate()`,于是"暂停全部自动化 / 仅提醒模式"对它终于生效(修 P2)。
+
+        `specs=None` 表示跑**全部**任务(手动刷新 / 初始同步走这条,行为与改造
+        前一致)。后台 _loop 传入"本跳到期的那几个任务",实现 per-task 独立时钟。
+        """
+        for spec in (specs if specs is not None else _tasks.REGISTRY.values()):
+            self.phase = spec.label
+            try:
+                _tasks.run_task(self, spec)
+            except Exception as e:  # noqa: BLE001
+                # run_task 内部已尽量兜异常;这里再兜一层,确保任一任务都不会
+                # 把整轮刷新带崩(不变量 I4)。
+                print("[!] 任务 %s 异常: %s" % (spec.key, str(e)[:160]))
 
     def _sky_tick(self, client=None):
         """天空之境定时检查: 读状态 -> 完成未领就领 -> 空闲且开自动探索就探索。
@@ -2146,11 +2307,39 @@ class Engine(object):
         """
         cli = client or self.daemon.client
         if cli is None:
-            return
+            return {"silent": True}
+        # 商城状态初始化: 第一次轮询时把所有已知商城读一遍, 供页面展示(只读, 不买)。
+        # 之后靠用户手动「刷新所有商城」或购买后重读更新。
+        if not self.mall_states:
+            results = {}
+            for mid in cok_mall.MALLS:
+                try:
+                    st = cok_mall.list_mall(cli, mid)
+                except Exception as e:  # noqa: BLE001
+                    st = {"ok": False, "error": str(e)[:160]}
+                results[mid] = st
+                with self.lock:
+                    self.mall_states[mid] = st if isinstance(st, dict) else {}
         if not self.mall_auto_buy:
-            return
+            return {"silent": True}
+        # 购买时段约束(not_before): 游戏服商城限购每天北京时间 08:00 才重置
+        # (线上实测 refreshTime, 见 docs/SCHEDULER.md §8.2)。08:00 之前服务端
+        # 仍报"已达上限" —— 此时**绝不能**去记 satisfied, 否则新一天的周期键会被
+        # 提前标成"已满足", 把 08:00 之后真正该买的那一单挡掉。所以 08:00 前
+        # 只做上面的只读初始化, 购买逻辑整段跳过。
+        spec = _tasks.REGISTRY.get("mall_auto_buy")
+        not_before = getattr(spec, "not_before", "") if spec else "08:00"
+        if not_before and not self._game_time_reached(not_before):
+            return {"status": "waiting",
+                    "note": "未到购买时段(游戏服 %s 刷新限购)" % not_before}
+        # 周期键来自服务器日期归一后的 day / week(ISO) / month ——
+        # daily/weekly/monthly 用同一本账本表达(P3 真周期)。
+        try:
+            periods = self._task_periods(self.daemon.ctx().get("date"))
+        except Exception:  # noqa: BLE001
+            periods = self._task_periods(None)
+        acct = getattr(self, "account_key", "") or ""
         now = int(time.time())
-        today = self._today_str()
         acted = []
         for mall_id, items in (self.mall_auto_buy or {}).items():
             enabled_items = [it for it in items if it.get("enabled")]
@@ -2175,14 +2364,13 @@ class Engine(object):
                     continue
                 period = str(it.get("period") or "daily")
                 max_price = it.get("maxPrice")
-                # 去重: 同一商城+商品+周期内已买过就不再买
-                last_key = "mall_buy_%s_%s" % (mall_id, target_id)
-                last = getattr(self, last_key, None)
-                if last:
-                    last_day = last.get("day", "")
-                    last_period = last.get("period", period)
-                    if last_period == period and last_day == today:
-                        continue
+                # 去重: 同一商城+商品+周期内若账本已记 done/satisfied 就不再买。
+                # 账本落库(task_ledger), 进程重启也不会重复购买(P3)。
+                item_key = "%s_%s" % (mall_id, target_id)
+                pkey = _tasks.ledger_key(period, periods)
+                led = self._mall_ledger_get(acct, item_key, pkey)
+                if led and led.get("status") in ("done", "satisfied"):
+                    continue
                 # 找商品
                 goods = None
                 for g in st.get("goods") or []:
@@ -2190,19 +2378,25 @@ class Engine(object):
                         goods = g
                         break
                 if not goods:
+                    # 读不到商品(列表缺项/临时问题): 不写账本 ⇒ 下一轮再试。
                     acted.append("商城 %s 商品 %s 未找到" % (mall_id, target_id))
                     continue
                 # 服务端上限
                 already = int(goods.get("alreadyBuyTimes") or 0)
                 limit = int(goods.get("buyTimes") or 0)
                 if limit and already >= limit:
+                    # 外部已满足(服务端说买够了): 记 satisfied ⇒ 本周期不再重试、
+                    # 不再每轮刷屏(P4: 消掉线上 24h 的 142 条"已达上限"噪音)。
                     acted.append("商城 %s 商品 %s 已达上限(%d/%d)" % (mall_id, target_id, already, limit))
+                    self._mall_ledger_set(acct, item_key, pkey, "satisfied",
+                                          "已达上限(%d/%d)" % (already, limit))
                     continue
                 # 价格上限
                 price = goods.get("price")
                 if max_price is not None and price is not None:
                     try:
                         if float(price) > float(max_price):
+                            # 价格暂时超上限: 不写账本 ⇒ 降价后仍可买。
                             acted.append("商城 %s 商品 %s 价格%s超过上限%s，跳过" % (mall_id, target_id, price, max_price))
                             continue
                     except (TypeError, ValueError):
@@ -2215,8 +2409,12 @@ class Engine(object):
                     acted.append("商城 %s 已购买 %s(%s) ×%d，花费%s" % (
                         mall_id, goods.get("name") or target_id, target_id,
                         int(it.get("num") or 1), r.get("costNum") or "?"))
-                    setattr(self, last_key, {"day": today, "period": period})
+                    # 真买到了才记 done(不变量 I5: 失败绝不标完成)。
+                    self._mall_ledger_set(acct, item_key, pkey, "done",
+                                          "已购买 ×%d" % int(it.get("num") or 1))
                 else:
+                    # 购买失败: 不写账本 ⇒ 下一轮再试(可能已部分生效, 下一轮会
+                    # 重新读 alreadyBuyTimes 决定)。
                     acted.append("商城 %s 购买 %s 失败: %s" % (
                         mall_id, target_id, r.get("errorCode") or r.get("error") or "未知"))
         if acted:
@@ -2225,6 +2423,24 @@ class Engine(object):
             with self.lock:
                 self.mall_auto_buy_last_note = note
                 self.mall_auto_buy_last_at = now
+            return {"ok": True, "note": note}
+        return {"silent": True}
+
+    def _mall_ledger_get(self, acct, item_key, period_key):
+        """查商城购买账本(容错: 库不可用时返回 None ⇒ 退化成"每轮都试")。"""
+        try:
+            return _store.task_ledger_get(acct, "mall_auto_buy", item_key, period_key)
+        except Exception as e:  # noqa: BLE001
+            _quiet(e, "商城账本读取")
+            return None
+
+    def _mall_ledger_set(self, acct, item_key, period_key, status, detail=""):
+        """落商城购买账本(容错: 库不可用时静默, 不影响购买主流程)。"""
+        try:
+            _store.task_ledger_set(acct, "mall_auto_buy", item_key, period_key,
+                                   status, detail)
+        except Exception as e:  # noqa: BLE001
+            _quiet(e, "商城账本落库")
 
     def _mall_view(self):
         """商城给页面用的视图: 所有商城状态 + 自动购买配置。"""
@@ -2246,6 +2462,26 @@ class Engine(object):
         """按服务器日期(北京时间)返回今天字符串，用于日/周/月去重。"""
         lt = time.localtime(time.time() + 8 * 3600)
         return time.strftime("%Y-%m-%d", lt)
+
+    def _game_time_reached(self, hhmm):
+        """游戏服(国服北京时间)当前时刻是否已过 "HH:MM"。
+
+        用于 TaskSpec.not_before: 商城限购每天 08:00 才在游戏服重置,
+        08:00 前去买只会被服务端判"已达上限"。时间取**服务器时钟**
+        (daemon.server_now, 落到北京时间), 不用本机时间 —— 服务器时区/漂移
+        会让本机时间失准(见 docs/SCHEDULER.md Q2)。
+        """
+        try:
+            hh, mm = str(hhmm).split(":")
+            need = int(hh) * 60 + int(mm)
+        except (TypeError, ValueError):
+            return True
+        try:
+            ms = self.daemon.server_now or int(time.time() * 1000)
+        except Exception:  # noqa: BLE001
+            ms = int(time.time() * 1000)
+        lt = time.localtime(ms / 1000 + 8 * 3600)
+        return (lt.tm_hour * 60 + lt.tm_min) >= need
 
     # ---------------- 联盟(科技/任务板/捐献/使命/商店) ----------------
 
@@ -2855,6 +3091,44 @@ class Engine(object):
         """当前账号是否被用户显式按住离线(持久意图)。"""
         return bool(self.settings.get("offlineHold"))
 
+    def _due_work(self, now):
+        """本跳(≤_loop_tick 秒)该做什么:返回 (want_watch, due_specs)。
+
+        纯内存判断,不碰网络。各自看自己的"下次到期时刻":
+          * watchers 按 self.args.interval(默认 300s)到期;
+          * 每个任务按 `cok_tasks.task_interval`(every + 用户覆盖)到期,
+            且还要 `wants_run`(设置层允许,不含账号占用)才算"值得为它连一次"。
+        返回的 due_specs 顺序 = 注册表顺序,保持与改造前一致。
+        """
+        want_watch = now >= float(self._watch_next or 0)
+        due = []
+        for spec in _tasks.REGISTRY.values():
+            if now < float(self._task_next.get(spec.key, 0) or 0):
+                continue
+            if not _tasks.wants_run(self, spec):
+                # 设置层就否了(暂停/停用/开关关):推进到期时刻,避免每 10s 重判。
+                self._task_next[spec.key] = now + _tasks.task_interval(self, spec)
+                continue
+            due.append(spec)
+        return want_watch, due
+
+    def _advance_schedule(self, now, did_watch, ran_specs):
+        """真正连上并做完后,推进对应项的下次到期时刻。
+
+        ⚠️ 只推进"这一跳真的做了"的项。被占用/让路而没做的,到期时刻**不前移**,
+        占用一解除下一跳(≤_loop_tick)就补跑 —— 这正是 Phase 2 的核心收益。
+        """
+        if did_watch:
+            self._watch_next = now + float(max(1, self.args.interval))
+        for spec in ran_specs:
+            self._task_next[spec.key] = now + _tasks.task_interval(self, spec)
+
+    def _sleep_tick(self):
+        """睡一个调度跳(_loop_tick 秒),可被 _stop 立即打断。"""
+        end = time.time() + float(self._loop_tick)
+        while not self._stop.is_set() and time.time() < end:
+            time.sleep(min(0.5, max(0.05, end - time.time())))
+
     def _loop(self):
         # ⚠️ 线程名里带上账号 key(2026-11-22 线上排障):
         #    三个号各跑一个 "cok-web-engine" 线程, 线程名一样 ⇒ 诊断端点
@@ -2960,13 +3234,25 @@ class Engine(object):
                             break
                         time.sleep(1.0)
                     continue
-                ok, note = self._poll_once()
-                if not ok and "让出账号" in note:
-                    for _ in range(int(max(1, self.args.interval) / 1.0)):
-                        if self._stop.is_set():
-                            break
-                        time.sleep(1.0)
+                # ── Phase 2 独立时钟 ──────────────────────────────────────
+                # 每 _loop_tick 秒醒一次, 只做"本跳到期"的事:
+                #   * 到期项都没有 ⇒ 不连游戏服, 睡一跳再看(避免每 10s 连一次
+                #     的连接抖动 / 互踢);
+                #   * 被占用(打怪/扫描/App 在线)而让路 ⇒ 到期时刻**不前移**,
+                #     占用一解除, 下一跳(≤_loop_tick 秒)就补跑;
+                #   * 真做完了 ⇒ 推进对应项的下次到期时刻。
+                now = time.time()
+                want_watch, due = self._due_work(now)
+                if not want_watch and not due:
+                    self._sleep_tick()
                     continue
+                ok, note = self._poll_once(want_watch=want_watch, due_specs=due)
+                if not ok and "让出账号" in note:
+                    # 让路不算故障, 也不推进到期时刻; 睡一跳, 占用解除即补。
+                    self._sleep_tick()
+                    continue
+                if ok:
+                    self._advance_schedule(now, want_watch, due)
             except Exception as e:  # noqa: BLE001
                 with self.lock:
                     self.connected = False
@@ -2985,12 +3271,13 @@ class Engine(object):
             if self.persistent and self.settings.get("autoShield"):
                 # 常驻 + 自动开罩: 睡眠期间定时戳一下连接, 把"被攻击"的推送读出来。
                 # 否则推送要等到下一轮轮询(默认 5 分钟)才被发现, 兵早被打完了。
+                # 这条路径自带 20s ping + 占用让路, 节奏不变; 它结束后循环回到
+                # 顶部会用 _due_work 重新评估任务到期, 不受影响。
                 self._sleep_with_push_watch()
             else:
-                for _ in range(int(max(1, self.args.interval) / 1.0)):
-                    if self._stop.is_set():
-                        break
-                    time.sleep(1.0)
+                # Phase 2: 睡一个调度跳(不再睡满整轮), 好让到期任务 ≤_loop_tick
+                # 秒内就被重新评估、及时补跑。
+                self._sleep_tick()
 
     def _sleep_with_push_watch(self):
         """睡眠期间定时"戳一下"连接, 及时收到"被攻击"推送。
@@ -3154,6 +3441,8 @@ class Engine(object):
                 "assist": self._assist_view(),
                 # 积分商城(积分任务奖励)
                 "score": self._score_view(),
+                # 商城(每个商城一个卡片, 含积分商城 mallId=125)
+                "mall": self._mall_view(),
                 "autoWelfare": bool(self.settings.get("autoWelfare", False)),
                 "dock": {
                     "ships": self._dock_ships_view(),
@@ -5825,6 +6114,58 @@ class Engine(object):
                 "settings": {"lvLow": self.settings.get("lvLow"),
                              "lvHigh": self.settings.get("lvHigh")}}
 
+    def _set_task_config(self, body):
+        """运维定时任务:停用/启用 + 覆盖间隔(纯本地, 不碰游戏服, 不进操作锁)。
+
+        只认注册表里真实存在的任务 key,写回 settings 的 taskDisabled /
+        taskIntervalOverrides,下一次调度跳(≤_loop_tick)就按新配置评估。
+        body: {key, disabled?(bool), every?(int 秒, 0/空=清除覆盖用默认)}
+        """
+        key = str(body.get("key") or "")
+        if key not in _tasks.REGISTRY:
+            return {"ok": False, "error": "未知定时任务 %r" % key}
+        disabled = self.settings.get("taskDisabled") or []
+        if not isinstance(disabled, list):
+            disabled = list(disabled) if isinstance(disabled, (tuple, set)) else []
+        overrides = self.settings.get("taskIntervalOverrides") or {}
+        if not isinstance(overrides, dict):
+            overrides = {}
+        else:
+            overrides = dict(overrides)
+        changed = False
+        if "disabled" in body:
+            want_off = str(body.get("disabled")).strip().lower() in (
+                "1", "true", "yes", "on") or body.get("disabled") is True
+            if want_off and key not in disabled:
+                disabled.append(key)
+                changed = True
+            elif not want_off and key in disabled:
+                disabled = [k for k in disabled if k != key]
+                changed = True
+        if "every" in body:
+            raw = body.get("every")
+            if raw in (None, "", 0, "0"):
+                if key in overrides:
+                    overrides.pop(key, None)
+                    changed = True
+            else:
+                try:
+                    sec = int(raw)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "间隔需要正整数秒"}
+                # 10s ~ 24h: 下限对齐调度跳(低于一跳没意义), 上限防手滑写成毫秒。
+                sec = max(10, min(86400, sec))
+                if overrides.get(key) != sec:
+                    overrides[key] = sec
+                    changed = True
+        if changed:
+            self.settings["taskDisabled"] = disabled
+            self.settings["taskIntervalOverrides"] = overrides
+            self._save_settings()
+        return {"ok": True, "key": key, "disabled": key in disabled,
+                "every": overrides.get(key, int(_tasks.REGISTRY[key].every)),
+                "tasks": self._scheduler_tasks()}
+
     def _hook_test(self, body):
         """发一条测试 webhook(纯本地, 不碰游戏服)。"""
         url = str(body.get("url") or "").strip()
@@ -5847,6 +6188,8 @@ class Engine(object):
         # 否则一轮慢轮询(最长 60 秒)会把"保存设置"也一起堵住。
         if act == "set-setting":
             return self._set_setting(body)
+        if act == "set-task-config":
+            return self._set_task_config(body)
         if act == "hook-test":
             return self._hook_test(body)
         if act == "automation-recheck":
@@ -6568,30 +6911,19 @@ class Engine(object):
                 cfg = body.get("config") or {}
                 if not isinstance(cfg, dict):
                     return {"ok": False, "error": "config 必须是对象 {mallId: [items]}"}
-                clean = {}
-                for mid, items in cfg.items():
-                    if not isinstance(items, list):
-                        continue
-                    clean_items = []
-                    for it in items:
-                        tid = str(it.get("targetId") or "").strip()
-                        if not tid:
-                            continue
-                        clean_items.append({
-                            "targetId": tid,
-                            "name": str(it.get("name") or ""),
-                            "period": str(it.get("period") or "daily"),
-                            "maxPrice": it.get("maxPrice"),
-                            "num": int(it.get("num") or 1),
-                            "forceBuy": int(it.get("forceBuy") or 0),
-                            "enabled": bool(it.get("enabled", False)),
-                        })
-                    clean[mid] = clean_items
+                clean = self._clean_mall_auto_buy(cfg)
                 self.mall_auto_buy = clean
+                # 落盘, 与 act=="mall" 那条路径保持一致(写的是同一份内存)。
+                self.settings["mallAutoBuy"] = clean
+                self._save_settings()
                 return {"ok": True, "config": clean, "view": self._mall_view()}
             return {"ok": False, "error": "未知积分商城操作 %r" % sub}
         if act == "mall":
             # 商城统一接口: 读取/购买/配置自动购买
+            # ⚠️ 强制重建连接: daemon 轮询结束后会 close daemon.client（ondemand 模式）,
+            # 留下死连接。不重建的话 mall.data 全部 Broken pipe。
+            self._drop_daemon_client()
+            self._ensure_client()
             cli = self.daemon.client
             if cli is None:
                 return {"ok": False, "error": "还没有连接游戏服"}
@@ -6603,6 +6935,17 @@ class Engine(object):
                     results[mid] = st
                     with self.lock:
                         self.mall_states[mid] = st if isinstance(st, dict) else {}
+                    # 连接断了就停止后续商城读取, 把 daemon.client 置 None 让下次重连
+                    err = (st or {}).get("error") or ""
+                    if any(s in err for s in ("连接被服务端关闭", "Broken pipe", "已收 0/3", "timed out", "timeout")):
+                        try:
+                            if cli is not None:
+                                cli.close()
+                        except Exception:
+                            pass
+                        if self.daemon.client is cli:
+                            self.daemon.client = None
+                        break
                 return {"ok": True, "malls": results, "view": self._mall_view()}
             if sub == "buy-mall":
                 mall_id = body.get("mallId")
@@ -6614,10 +6957,20 @@ class Engine(object):
                                            force_buy=int(body.get("forceBuy") or 0))
                 if r.get("ok"):
                     self.daemon.emit("mall_buy", {"note": "手动购买 mall %s target %s" % (mall_id, target_id)})
+                else:
+                    # 购买失败时, 服务端可能已断开连接(某些错误码如 350173 已下架/已达上限)
+                    # 把 daemon.client 置 None, 强制下次 _ensure_client 重连
+                    try:
+                        cli.close()
+                    except Exception:
+                        pass
+                    if self.daemon.client is cli:
+                        self.daemon.client = None
                 try:
-                    st = cok_mall.list_mall(cli, mall_id)
-                    with self.lock:
-                        self.mall_states[mall_id] = st if isinstance(st, dict) else {}
+                    if cli is not None and self.daemon.client is cli:
+                        st = cok_mall.list_mall(cli, mall_id)
+                        with self.lock:
+                            self.mall_states[mall_id] = st if isinstance(st, dict) else {}
                 except Exception as e:
                     _quiet(e, "商城购买后重读")
                 return {"ok": bool(r.get("ok")),
@@ -6631,26 +6984,13 @@ class Engine(object):
                 cfg = body.get("config") or {}
                 if not isinstance(cfg, dict):
                     return {"ok": False, "error": "config 必须是对象 {mallId: [items]}"}
-                clean = {}
-                for mid, items in cfg.items():
-                    if not isinstance(items, list):
-                        continue
-                    clean_items = []
-                    for it in items:
-                        tid = str(it.get("targetId") or "").strip()
-                        if not tid:
-                            continue
-                        clean_items.append({
-                            "targetId": tid,
-                            "name": str(it.get("name") or ""),
-                            "period": str(it.get("period") or "daily"),
-                            "maxPrice": it.get("maxPrice"),
-                            "num": int(it.get("num") or 1),
-                            "forceBuy": int(it.get("forceBuy") or 0),
-                            "enabled": bool(it.get("enabled", False)),
-                        })
-                    clean[mid] = clean_items
+                clean = self._clean_mall_auto_buy(cfg)
                 self.mall_auto_buy = clean
+                # 落盘: 写进 settings(DB 权威 + 文件兜底, 按账号隔离), 跨重启保留。
+                # 以前只改内存, 服务一重启(部署/回收)就丢 —— 正是"勾选后刷新又
+                # 变未勾选"的根因。
+                self.settings["mallAutoBuy"] = clean
+                self._save_settings()
                 return {"ok": True, "config": clean, "view": self._mall_view()}
             return {"ok": False, "error": "未知商城操作 %r" % sub}
         if act == "locate":

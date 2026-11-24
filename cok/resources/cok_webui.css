@@ -231,6 +231,19 @@
   .tag.warn{background:rgba(224,165,58,.14);color:#e8bd6a;border-color:rgba(224,165,58,.3)}
   .tag.bad{background:rgba(239,83,80,.13);color:#ff9a95;border-color:rgba(239,83,80,.3)}
   .tag.info{background:var(--accent-dim);color:var(--accent2);border-color:rgba(77,141,255,.3)}
+  /* 定时任务设置区(看板「定时任务」卡片底部) */
+  .sched-settings{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+  .sched-settings:empty{display:none}
+  .sched-set-ttl{font-size:var(--fs-sm);color:var(--fg2);margin-bottom:8px}
+  .sched-set-ttl .mini{color:var(--dim2);font-weight:400;margin-left:6px}
+  .sched-row{display:flex;align-items:center;gap:10px;padding:5px 0;flex-wrap:wrap}
+  .sched-row+.sched-row{border-top:1px solid var(--line2)}
+  .sched-on{display:inline-flex;align-items:center;gap:7px;cursor:pointer;min-width:150px}
+  .sched-on input{margin:0;accent-color:var(--accent);width:15px;height:15px;cursor:pointer;flex:0 0 15px}
+  .sched-tags{display:inline-flex;gap:5px;align-items:center}
+  .sched-int{margin-left:auto;font-size:var(--fs-sm);color:var(--dim)}
+  .sched-int input{width:72px;padding:3px 6px;border-radius:7px;border:1px solid var(--line);
+     background:var(--surface);color:var(--fg);font-size:var(--fs-sm)}
 
   /* 操作结果条 */
   .res{margin-top:9px;padding:6px 11px;border-radius:var(--r-sm);font-size:var(--fs-sm);line-height:1.5;

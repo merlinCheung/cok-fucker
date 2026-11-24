@@ -157,6 +157,25 @@ CREATE TABLE IF NOT EXISTS archive (
     created_at     REAL NOT NULL DEFAULT 0
 );
 
+-- 定时任务幂等账本（见 docs/SCHEDULER.md §3.4）。
+-- 语义是"目标达成没有"而不是"这一轮试过没有"：
+--   done      —— 这个周期里真做成了（买到 / 领到）；
+--   satisfied —— 服务端说已达上限，外部已满足，本周期不必再做；
+--   failed    —— 做了但失败（只记诊断，不挡下一轮重试）。
+-- period_key 直接存归一后的周期键（2026-11-24 / 2026-W47 / 2026-11 / ""），
+-- 于是 daily/weekly/monthly 用同一张表表达：换周期 = 换 period_key = 重新评估。
+-- 为什么落库而不是内存 setattr：进程一重启内存标记就丢，当天会重复购买。
+CREATE TABLE IF NOT EXISTS task_ledger (
+    account_key    TEXT NOT NULL DEFAULT '',
+    task           TEXT NOT NULL DEFAULT '',   -- TaskSpec.key
+    item           TEXT NOT NULL DEFAULT '',   -- 子键（如 targetId）；顶层任务用 ''
+    period_key     TEXT NOT NULL DEFAULT '',   -- 归一后的周期键
+    status         TEXT NOT NULL DEFAULT '',   -- done / satisfied / failed
+    at             INTEGER NOT NULL DEFAULT 0, -- 落账时间（秒）
+    detail         TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (account_key, task, item, period_key)
+);
+
 CREATE INDEX IF NOT EXISTS idx_task_run_key ON task_run(key);
 CREATE INDEX IF NOT EXISTS idx_archive_kind ON archive(kind, key, created_at);
 CREATE INDEX IF NOT EXISTS idx_client_state ON client_state(owner, key);
@@ -1266,3 +1285,55 @@ def archive_cleanup(keep=5000):
     _write("DELETE FROM archive WHERE id IN"
            " (SELECT id FROM archive ORDER BY created_at ASC LIMIT ?)", (cut,))
     return cut
+
+
+# ---------------------------------------------------------------- 定时任务账本
+
+def task_ledger_get(account_key, task, item="", period_key=""):
+    """查一条账本记录（dict 或 None）。见 docs/SCHEDULER.md §3.4。"""
+    _ensure_tables()
+    r = _q_one(
+        "SELECT status, at, detail FROM task_ledger"
+        " WHERE account_key=? AND task=? AND item=? AND period_key=?",
+        (str(account_key or ""), str(task or ""), str(item or ""),
+         str(period_key or "")))
+    if not r:
+        return None
+    return {"status": r["status"], "at": int(r["at"] or 0),
+            "detail": r["detail"] or ""}
+
+
+def task_ledger_set(account_key, task, item, period_key, status, detail=""):
+    """落一条账本记录（同唯一键覆盖）。status: done / satisfied / failed。"""
+    _ensure_tables()
+    _write(
+        "INSERT INTO task_ledger"
+        " (account_key, task, item, period_key, status, at, detail)"
+        " VALUES (?,?,?,?,?,?,?)"
+        " ON CONFLICT(account_key, task, item, period_key) DO UPDATE SET"
+        " status=excluded.status, at=excluded.at, detail=excluded.detail",
+        (str(account_key or ""), str(task or ""), str(item or ""),
+         str(period_key or ""), str(status or ""), int(now()),
+         str(detail or "")[:400]))
+
+
+def task_ledger_list(account_key=None, task=None, limit=200):
+    """查最近 N 条账本（排障/页面用）。"""
+    _ensure_tables()
+    sql = "SELECT * FROM task_ledger WHERE 1=1"
+    args = []
+    if account_key is not None:
+        sql += " AND account_key=?"
+        args.append(str(account_key))
+    if task is not None:
+        sql += " AND task=?"
+        args.append(str(task))
+    sql += " ORDER BY at DESC LIMIT ?"
+    args.append(max(1, int(limit)))
+    out = []
+    for r in _q_all(sql, tuple(args)):
+        out.append({"account_key": r["account_key"], "task": r["task"],
+                    "item": r["item"], "period_key": r["period_key"],
+                    "status": r["status"], "at": int(r["at"] or 0),
+                    "detail": r["detail"] or ""})
+    return out

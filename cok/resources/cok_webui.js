@@ -1620,8 +1620,9 @@ function renderScore(st){
     b.classList.toggle('primary', n>0);
     b.textContent=n>0?('一键领取 ('+n+')'):'一键领取';
   }
-const sum=$('sumScore');
-if(sum) sum.textContent=sc.ok?('积分 '+(sc.monthIntegral!=null?sc.monthIntegral:'-')+' · 可领 '+(sc.claimable||0)):'';
+  const sum=$('sumScore');
+  if(sum) sum.textContent=sc.ok?('积分 '+(sc.monthIntegral!=null?sc.monthIntegral:'-')+' · 可领 '+(sc.claimable||0)):'';
+}
 
 /* 积分商城自动购买配置渲染 */
 function intVal(v){
@@ -1641,9 +1642,9 @@ function renderMall(st){
   const malls=mall.malls||cok_mall_meta();
   const lastNote=mall.last_note||'';
   const lastAt=mall.last_at||0;
+  const n=Object.keys(states).length;
 
   if(hint){
-    const n=Object.keys(states).length;
     hint.textContent = n
       ? ('已加载 '+n+' 个商城 · 自动购买最后: '+(lastNote?lastNote:'-')+(lastAt?' · '+ago(lastAt/1000):''))
       : '点「刷新所有商城」加载商城列表';
@@ -1690,6 +1691,10 @@ function renderMall(st){
       +'<div class="hdTools">'
       +'<button class="mallRefresh" data-mid="'+esc(mid)+'">刷新</button>'
       +'<label style="margin-left:auto"><input type="checkbox" class="mallAutoToggle" data-mid="'+esc(mid)+'"'+(auto[mid]&&auto[mid].some(it=>it.enabled)?' checked':'')+'> 自动购买</label>'
+      // 折叠按钮: 商城商品多(道具商城 206 行), 折叠后只留标题条。
+      // 状态存在 localStorage(cokFolded), 跟控制台其它卡片同一套机制 ——
+      // 键盘 F「折叠/展开当前页全部卡片」也会带上这些商城卡。
+      +'<button class="fold" data-fold="cardMall'+esc(mid)+'" title="折叠/展开">－</button>'
       +'</div></div>'
       +'<div class="mallBody" id="mallBody'+mid+'">'
       +(err?'<div class="empty">读取失败: '+esc(err)+'</div>':(goods.length?'<table class="sqtable"><thead><tr>'
@@ -1704,19 +1709,19 @@ function renderMall(st){
           const limitText = limit?(`${already}/${limit}`):('-/-');
           const canBuy = !limit || already<limit;
           const periodSel = `
-            <select class="mallPeriod" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'">
-              <option value="daily"'+(it.period==='daily'?'selected':'')+'>每天</option>
-              <option value="weekly"'+(it.period==='weekly'?'selected':'')+'>每周</option>
-              <option value="monthly"'+(it.period==='monthly'?'selected':'')+'>每月</option>
+            <select class="mallPeriod" data-mid="${esc(mid)}" data-tid="${esc(g.targetId)}">
+              <option value="daily"${it.period==='daily'?' selected':''}>每天</option>
+              <option value="weekly"${it.period==='weekly'?' selected':''}>每周</option>
+              <option value="monthly"${it.period==='monthly'?' selected':''}>每月</option>
             </select>`;
           const maxPriceInp = `
-            <input type="number" class="mallMaxPrice" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'"
-                   value="'+(it.maxPrice!=null?it.maxPrice:'')+'" placeholder="无上限">`;
+            <input type="number" class="mallMaxPrice" data-mid="${esc(mid)}" data-tid="${esc(g.targetId)}"
+                   value="${it.maxPrice!=null?it.maxPrice:''}" placeholder="无上限">`;
           const numInp = `
-            <input type="number" class="mallNum" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'"
-                   value="'+(it.num!=null?it.num:1)+'" min="1">`;
+            <input type="number" class="mallNum" data-mid="${esc(mid)}" data-tid="${esc(g.targetId)}"
+                   value="${it.num!=null?it.num:1}" min="1">`;
           const enabledChk = `
-            <label style="margin:0"><input type="checkbox" class="mallEnabled" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'"'+(enabled?'checked':'')+'></label>`;
+            <label style="margin:0"><input type="checkbox" class="mallEnabled" data-mid="${esc(mid)}" data-tid="${esc(g.targetId)}"${enabled?' checked':''}></label>`;
           const buyBtn = canBuy
             ? '<button class="mallBuyOne" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'" data-itemid="'+esc(g.itemId||'')+'" data-name="'+esc(g.name||'')+'" data-price="'+esc(String(g.price||''))+'">购买</button>'
             : '<span class="tag">已达上限</span>';
@@ -1733,6 +1738,8 @@ function renderMall(st){
             +'</tr>';
         }).join('')
         +'</tbody></table>':'<div class="empty">没有商品</div>'))
+      +'</div>'   // /mallBody
+      +'</div>';  // /card
   }).join('');
 
   // 绑定事件
@@ -1782,6 +1789,11 @@ function renderMall(st){
       await saveMallAutoItems();
     };
   });
+
+  // 商城卡片是**每次重绘都重建**的(innerHTML 整个换掉), 折叠状态存在
+  // localStorage(cokFolded)。不重新 apply 一次, 用户折起来的商城卡
+  // 会被下一次轮询/刷新弹回去 —— 这里跟控制台其它卡片用同一套机制。
+  applyFold();
 }
 
 function cok_mall_meta(){
@@ -1858,7 +1870,6 @@ $('btnMallRefreshAll').onclick=async()=>{
     await refresh(true);
   });
 };
-}
 
 /* 福利中心(每日好礼 / 龙之馈赠) */
 function renderWelfare(st){
@@ -2106,6 +2117,95 @@ function renderAlliance(st){
   }
 }
 
+/* 定时任务看板: 后台自动触发了什么动作、结果如何、为什么没做。
+   纯只读 —— 数据来自 st.automation(/api/state 已带),不额外请求、不改游戏。
+   只看"自动"来源(source!=='manual'),手动点的操作不算定时任务。 */
+const SCHED_TAG={success:'good', failed:'bad', skipped:'warn', waiting:'info'};
+const SCHED_TXT={success:'成功', failed:'失败', skipped:'跳过', waiting:'等待'};
+function renderSchedule(st){
+  const box=$('schedList');
+  if(!box) return;
+  // 任务设置区始终渲染(即便还没有任何流水), 放在最前面以免被下面的空态提前 return 跳过。
+  renderSchedTasks(st);
+  const au=st.automation||{};
+  const labels=au.labels||{};
+  const hist=(au.history||[]).filter(r=>r && r.source!=='manual');
+  const sum=$('schedSum');
+  if(au.paused){
+    if(sum) sum.textContent='已暂停全部自动化';
+  }else if(sum){
+    sum.textContent=(au.mode==='notify'?'仅提醒模式 · ':'')
+      +'最近 '+hist.length+' 条';
+  }
+  if(!hist.length){
+    box.innerHTML='<div class="empty">还没有定时任务记录。连上游戏服后, 自动签到/领奖/商城购买等触发时会按时间倒序出现在这里。</div>';
+    return;
+  }
+  box.innerHTML='<table class="sqtable"><thead><tr>'
+    +'<th class="mini">时间</th><th>任务</th><th class="mini">结果</th><th>说明</th>'
+    +'</tr></thead><tbody>'
+    +hist.slice(0,60).map(r=>{
+      const name=labels[r.rule]||r.rule||'-';
+      const tagCls=SCHED_TAG[r.status]||'';
+      const tagTxt=SCHED_TXT[r.status]||r.status||'-';
+      // 成功看 summary(做了什么); 失败/跳过/等待看 reason(为什么没做/没做成),
+      // 这正是看板要回答的问题。reason 缺失时回退到 summary。
+      const detail=(r.status==='success')
+        ? (r.summary||r.reason||'-')
+        : (r.reason||r.summary||'-');
+      return '<tr>'
+        +'<td class="mini" title="'+esc(ts(r.at*1000))+'">'+esc(ago(r.at))+'</td>'
+        +'<td>'+esc(name)+'</td>'
+        +'<td class="mini"><span class="tag '+tagCls+'">'+esc(tagTxt)+'</span></td>'
+        +'<td class="mini">'+esc(String(detail).slice(0,200))+'</td>'
+        +'</tr>';
+    }).join('')
+    +'</tbody></table>';
+}
+
+/* 定时任务设置区: 每个任务一行 —— 启用/停用开关 + 间隔(秒)输入 + 周期/写标签。
+   写操作走 /api/action set-task-config(纯本地写 settings, 不连游戏服)。
+   ⚠️ 签名守卫: 只有任务列表的结构(key/间隔/停用)变了才重建 DOM, 否则每 5 秒
+   一轮刷新会把用户正在输入的间隔框重置掉。 */
+let SCHED_TASKS_SIG='';
+function renderSchedTasks(st){
+  const box=$('schedTasks');
+  if(!box) return;
+  const tasks=((st.automation||{}).tasks)||[];
+  if(!tasks.length){ box.innerHTML=''; SCHED_TASKS_SIG=''; return; }
+  const sig=tasks.map(t=>t.key+':'+t.every+':'+(t.disabled?1:0)).join('|');
+  if(sig===SCHED_TASKS_SIG) return;   // 结构没变, 别打断输入
+  SCHED_TASKS_SIG=sig;
+  const rows=tasks.map(t=>{
+    const tags=[t.period&&t.period!=='none'?('<span class="tag info">'+esc(t.period)+'</span>'):'',
+                t.write?'<span class="tag warn">写</span>':'<span class="tag">只读</span>'].join(' ');
+    return '<div class="sched-row" data-key="'+esc(t.key)+'">'
+      +'<label class="sched-on"><input type="checkbox" class="schedEnabled" data-key="'+esc(t.key)+'"'
+        +(t.disabled?'':' checked')+'><span>'+esc(t.label)+'</span></label>'
+      +'<span class="sched-tags">'+tags+'</span>'
+      +'<span class="sched-int">每 <input type="number" class="schedEvery" data-key="'+esc(t.key)+'"'
+        +' min="10" step="10" value="'+esc(String(t.every))+'"> 秒</span>'
+      +'</div>';
+  }).join('');
+  box.innerHTML='<div class="sched-set-ttl">任务设置 <span class="mini">停用某任务或调整检查间隔 · 立即生效</span></div>'+rows;
+  box.querySelectorAll('.schedEnabled').forEach(chk=>{
+    chk.onchange=async()=>{
+      const r=await api('/api/action',{action:'set-task-config',key:chk.dataset.key,disabled:!chk.checked});
+      if(r&&r.ok===false){ toast('保存失败: '+(r.errorText||r.error||''),'err'); }
+      else{ toast('已'+(chk.checked?'启用':'停用')+'任务','ok'); await refresh(true); }
+    };
+  });
+  box.querySelectorAll('.schedEvery').forEach(inp=>{
+    inp.onchange=async()=>{
+      const sec=parseInt(inp.value,10);
+      if(!isFinite(sec)||sec<10){ toast('间隔至少 10 秒','warn'); inp.value='10'; return; }
+      const r=await api('/api/action',{action:'set-task-config',key:inp.dataset.key,every:sec});
+      if(r&&r.ok===false){ toast('保存失败: '+(r.errorText||r.error||''),'err'); }
+      else{ toast('已设为每 '+sec+' 秒','ok'); await refresh(true); }
+    };
+  });
+}
+
 function renderEvents(st){
   const evs=st.events||[];
   const box=$('logs');
@@ -2156,6 +2256,7 @@ async function refresh(silent){
   S.state=st;
   renderHeader(st); renderAccounts(st); renderFleet(st); renderCardsStable(st); renderTaskStats(st); renderQueues(st); renderItems(st);
   renderBag(st); renderShield(st); renderEvents(st); renderHunt(st); renderDock(st); renderSky(st); renderWelfare(st); renderScore(st); renderMall(st); renderAlliance(st); renderAssist(st);
+  renderSchedule(st);
   renderStaminaItems(st.stamina_items);
   renderOverview(st); renderSummaries(st); renderScan(st);
   if(!silent) $('sLast').title='页面读取时间';

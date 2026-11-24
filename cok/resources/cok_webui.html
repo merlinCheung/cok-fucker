@@ -172,6 +172,11 @@
         <div class="hd"><div class="hd-t"><h2>任务达成统计</h2><span class="sub">从首次同步后开始累计 · 按服务器日期归档</span></div><div class="hdTools"><select id="taskStatsPeriod"><option value="day">今日</option><option value="week">本周</option><option value="month">本月</option></select><span class="sumline" id="taskStatsSum"></span><button class="fold" data-fold="cardTaskStats" title="折叠/展开">－</button></div></div>
         <div id="taskStats"><div class="empty">正在建立统计基线…</div></div>
       </div>
+      <div class="card span2" id="cardSchedule">
+        <div class="hd"><div class="hd-t"><h2>定时任务</h2><span class="sub">后台自动触发了什么 · 结果如何 · 为什么没做</span></div><div class="hdTools"><span class="sumline" id="schedSum"></span><button class="fold" data-fold="cardSchedule" title="折叠/展开">－</button></div></div>
+        <div id="schedList"><div class="empty">正在读取定时任务记录…</div></div>
+        <div class="sched-settings" id="schedTasks"></div>
+      </div>
     </div>
 
     <div class="sec">监控</div>
@@ -513,12 +518,14 @@
 
   <!-- ===================== 商城(独立 Tab) ===================== -->
   <div class="tabpane" id="paneMall" style="display:none">
-    <div class="card span2" id="cardMallAll">
-      <div class="hd"><div class="hd-t"><h2>商城</h2><span class="sub">mall.data 读取 + mall.buy 购买 · 每个商城独立卡片</span></div><div class="hdTools"><span class="sumline" id="sumMall"></span><button class="primary" id="btnMallRefreshAll">刷新所有商城</button></div></div>
-      <div id="mallCards"></div>
-      <div class="hint" id="mallHint">点「刷新所有商城」加载已知商城列表</div>
-      <div class="res" id="resMall">尚未操作</div>
+    <div class="sec">商城 <span class="mini" style="letter-spacing:0;text-transform:none;font-weight:400">mall.data 读取 + mall.buy 购买 · 每个商城一张卡, 单独折叠</span></div>
+    <div class="row">
+      <button class="primary" id="btnMallRefreshAll">刷新所有商城</button>
+      <span class="sumline" id="sumMall"></span>
     </div>
+    <div class="grid" id="mallCards"></div>
+    <div class="hint" id="mallHint">点「刷新所有商城」加载已知商城列表</div>
+    <div class="res" id="resMall">尚未操作</div>
   </div><!-- /paneMall -->
 </main>
 </div><!-- /shell -->
