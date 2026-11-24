@@ -1565,6 +1565,7 @@ function renderDock(st){
 
 /* 天空之境(TheHeavens): 探索 / 领取 */
 function renderSky(st){
+  if(st && !('sky' in st)) return;        // lean 省掉该字段时保留上次 DOM, 不重建
   const sk=st.sky||{};
   const box=$('skyList');
   if(!box) return;
@@ -1634,6 +1635,7 @@ function renderSky(st){
 
 /* 积分商城(积分好礼): 积分任务奖励 */
 function renderScore(st){
+  if(st && !('score' in st)) return;      // lean 省掉该字段时保留上次 DOM, 不重建
   const sc=st.score||{};
   const box=$('scoreList');
   if(!box) return;
@@ -1683,6 +1685,11 @@ function intVal(v){
 
 /* ---------------- 商城(独立 Tab): 每个商城一个卡片，支持实时购买 + 定时购买 ---------------- */
 function renderMall(st){
+  // ⚠️ lean 精简快照(看板/背包页)**整个省掉** st.mall —— 这时"字段不存在"
+  //    绝不能当成"配置为空": 否则会用空配置重建整张卡(勾选/周期全没),
+  //    用户一改参数, saveMallAutoItems 就把空配置存回后端 ⇒ 真丢配置。
+  //    字段缺失 ⇒ 原样保留上次 DOM, 不动。切到商城页会拉完整快照再渲染。
+  if(st && !('mall' in st)) return;
   const mall=st.mall||{};
   const box=$('mallCards');
   const hint=$('mallHint');
@@ -1990,6 +1997,7 @@ function renderWelfare(st){
 
 /* ---------------- 一键完成(CityAssist 面板) ---------------- */
 function renderAssist(st){
+  if(st && !('assist' in st)) return;     // lean 省掉该字段时保留上次 DOM, 不重建
   const as=st.assist||{};
   const box=$('assistList');
   if(!box) return;
@@ -2030,6 +2038,7 @@ function alCut(v,n){
   return t.length>n ? (t.slice(0,n)+'…') : t;
 }
 function renderAlliance(st){
+  if(st && !('alliance' in st)) return;   // lean 省掉该字段时保留上次 DOM, 不重建
   const al=st.alliance||{};
   const box=$('allianceList');
   if(!box) return;
