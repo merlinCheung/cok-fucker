@@ -28,6 +28,7 @@ import argparse
 import copy
 import datetime
 import json
+import gzip as _gzip
 import os
 import secrets
 import signal
@@ -834,6 +835,27 @@ class Handler(BaseHTTPRequestHandler):
             body = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        # gzip: /api/state 单账号拉过背包后 ~180KB, 5 秒一轮 × 多人在线放大明显。
+        # JSON 压缩比 5~8 倍, 且与 6 秒缓存天然兼容(缓存存 dict, 命中时照样重新
+        # 序列化+压缩)。只压够大的文本/JSON —— 小响应 gzip 头(~20B)反而更大;
+        # 图片/已压缩内容不碰。按客户端 Accept-Encoding 决定, 不支持就原样回。
+        enc = ""
+        try:
+            ae = self.headers.get("Accept-Encoding", "") or ""
+        except Exception:  # noqa: BLE001
+            ae = ""
+        compressible = ("json" in ctype or "text" in ctype
+                        or "javascript" in ctype or "css" in ctype
+                        or "html" in ctype or "xml" in ctype)
+        if compressible and len(body) >= 1024 and "gzip" in ae.lower():
+            try:
+                body = _gzip.compress(body, 6)
+                enc = "gzip"
+            except Exception:  # noqa: BLE001
+                enc = ""
+        if enc:
+            self.send_header("Content-Encoding", enc)
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -1004,6 +1026,27 @@ class Handler(BaseHTTPRequestHandler):
                 out["accounts"] = m.accounts_overview()
             except Exception:  # noqa: BLE001
                 pass
+            self._send(200, out)
+            return
+        if path == "/api/bag":
+            # 按需背包全量: /api/state 里已不带 items(~155KB), 背包 Tab 打开
+            # 或快照时间变化时, 前端单独拉这一条, 其余轮询不再背着它跑。
+            if not self._auth():
+                self._send(403, {"error": "unauthorized"})
+                return
+            self._send(200, {"ok": True, "bag": self._eng()._bag_view(full=True)})
+            return
+        if path == "/api/meta":
+            # 一次性静态元数据: 野怪等级表 / 编队预设。它们基本不变, 却曾经
+            # 每轮都塞进 /api/state 重发。前端进页面取一次、本地缓存即可。
+            if not self._auth():
+                self._send(403, {"error": "unauthorized"})
+                return
+            eng = self._eng()
+            out = {"ok": True,
+                   "monster_levels": cok_hunt.load_levels(),
+                   "squad_presets": eng._squad_preset_list(),
+                   "squad_preset": eng.settings.get("squadPreset") or ""}
             self._send(200, out)
             return
         if path == "/api/scan/status":

@@ -238,6 +238,9 @@ let ARMY_CHOICES = [];      // [{id,name,free,power,...}]
 let ARMY_LOADED = false;
 let SQUAD_PRESETS = [];     // 11 个编队预设(对齐游戏) [{index,name,spec,empty}]
 let SQUAD_PRESET_SEL = '';  // 当前选中的编队号
+// 野怪等级表: 静态数据, 不随轮询变。进页面时从 /api/meta 取一次并缓存,
+// 不再每轮塞进 /api/state(省带宽)。渲染处读这个全局, 没取到就空表兜底。
+let MONSTER_LEVELS = [];
 let FORCE_SPEC=null;        // 强制用这份编成重绘(切编队时用)
 
 function squadPresets(){
@@ -407,6 +410,19 @@ async function loadArmyChoices(){
   return ARMY_CHOICES;
 }
 
+/* 一次性拉静态元数据(野怪等级表): 进页面取一次, 缓存到 MONSTER_LEVELS,
+   不再每轮随 /api/state 重发(省带宽)。失败就留空表, 打怪卡片有兜底。 */
+async function loadMeta(){
+  try{
+    const r=await api('/api/meta');
+    if(r && r.ok && Array.isArray(r.monster_levels)){
+      MONSTER_LEVELS=r.monster_levels;
+      const sel=$('selMonster'); if(sel) sel.dataset.sig='';   // 强制重建等级下拉
+    }
+  }catch(e){}
+  return MONSTER_LEVELS;
+}
+
 
 
 /* ---------------- 折叠(状态存 localStorage, 跨刷新保留) ---------------- */
@@ -472,6 +488,11 @@ function switchTab(name){
   closeNav();
   try{ localStorage.setItem(TAB_KEY,name); }catch(e){}
   window.scrollTo({top:0,behavior:'smooth'});
+  // 背包 Tab: items 走按需 /api/bag, 打开时立刻拉一次(别干等下一轮)。
+  if(name==='bag'){
+    const bag=(S&&S.state&&S.state.bag)||{};
+    if(bag.loaded && BAG_FULL.at!==(bag.at||0)) loadBag();
+  }
 }
 document.addEventListener('click',(e)=>{
   const t=e.target.closest && e.target.closest('.navItem');
@@ -990,7 +1011,7 @@ function renderHunt(st){
   const mx=(au&&au.running&&au.stamina_max)?au.stamina_max:(h.stamina_max||100);
   $('staminaFill').style.width=(starting?100:Math.max(0,Math.min(100,cur/mx*100)))+'%';
   const lv=h.lv_low||1;
-  const per=(st.monster_levels||[]).find(x=>x.level===lv);
+  const per=(MONSTER_LEVELS||[]).find(x=>x.level===lv);
   const cost=per?per.usePower:10;
   // 启动中: 明确说"正在启动(哪一步)", 别让页面显示"读取失败"或干巴巴的 0/100
   // ⚠️ 2026-11-21: 区分三种情况 ——
@@ -1012,10 +1033,10 @@ function renderHunt(st){
             : (fmt(cur)+' / '+fmt(mx)))));
   // 等级下拉
   const sel=$('selMonster');
-  const sig=(st.monster_levels||[]).length+':'+h.max_level;
+  const sig=(MONSTER_LEVELS||[]).length+':'+h.max_level;
   if(sel.dataset.sig!==sig){
     sel.dataset.sig=sig;
-    sel.innerHTML=(st.monster_levels||[]).filter(x=>x.level<=(h.max_level||30))
+    sel.innerHTML=(MONSTER_LEVELS||[]).filter(x=>x.level<=(h.max_level||30))
       .map(x=>`<option value="${x.level}">${x.level} 级 ${esc(x.name||'')} · 消耗 ${x.usePower} 体力</option>`).join('')
       ||'<option value="1">1 级</option>';
   }
@@ -1289,9 +1310,30 @@ function renderItems(st){
 /* ---------------- 背包(login.init 实时快照, 按账号隔离) ---------------- */
 let BAG_CAT='all';     // all / shield / stamina / other
 const CAT_TXT={shield:'保护罩',stamina:'体力药水',other:'其他'};
+// 完整背包(含 items 全量 ~155KB): /api/state 已不带它, 这里按需从 /api/bag 拉
+// 并缓存。只在背包 Tab 打开、或快照时间(bag.at)变化时才拉一次, 不随轮询重发。
+let BAG_FULL={at:0,items:[]};
+let BAG_FETCHING=false;
+async function loadBag(force){
+  if(BAG_FETCHING) return;
+  BAG_FETCHING=true;
+  try{
+    const r=await api('/api/bag');
+    if(r && r.ok && r.bag){
+      BAG_FULL={at:r.bag.at||0, items:r.bag.items||[]};
+      const box=$('bagList'); if(box) box.dataset.sig='';   // 强制重渲
+      if(S&&S.state) renderBag(S.state);
+    }
+  }catch(e){}
+  finally{ BAG_FETCHING=false; }
+}
 function renderBag(st){
   // 背包 Tab: 全量道具列表。数据来源 login.init 快照, 开罩/喝药共享同一份
   const bag=st.bag||{};
+  // state 只带元数据(loaded/at/refreshing), items 走按需缓存 BAG_FULL。
+  // 快照时间变了(重新拉过背包)且背包 Tab 可见 ⇒ 补拉一次完整列表。
+  const bagTabOn=$('paneBag') && $('paneBag').style.display!=='none';
+  if(bag.loaded && bagTabOn && BAG_FULL.at!==(bag.at||0)) loadBag();
   const hint=$('bagCardHint');
   if(hint){
     if(bag.refreshing){
@@ -1304,7 +1346,7 @@ function renderBag(st){
       hint.textContent='快照 '+hhmmss(bag.at/1000)+' 拉取 '+ageTxt;
     }
   }
-  const all=bag.items||[];
+  const all=BAG_FULL.items||[];
   const shown=(BAG_CAT==='all')?all:all.filter(x=>x.cat===BAG_CAT);
   const cnt=$('bagCount');
   if(cnt) cnt.textContent='显示 '+shown.length+' / '+all.length+' 种';
@@ -1702,12 +1744,22 @@ function renderMall(st){
         +'<th>商品</th><th class="mini">价格</th><th class="mini">已买/上限</th>'
         +'<th class="mini">周期</th><th class="mini">最大价格</th><th class="mini">数量</th>'
         +'<th class="mini">启用</th><th>操作</th></tr></thead><tbody>'
-        +goods.map(g=>{
+        // 分类页签(联盟商店 139 / 不稳定商店 132): 同一张表里插分类标题行,
+        // 不拆成多张卡 —— 分类是**商城内部**的页签, 不是并列的商城。
+        +(()=>{ let lastCat=''; return goods.map(g=>{
           const it=autoItems[g.targetId]||{};
           const enabled=!!it.enabled;
           const already=intVal(g.alreadyBuyTimes), limit=intVal(g.buyTimes);
           const limitText = limit?(`${already}/${limit}`):('-/-');
           const canBuy = !limit || already<limit;
+          const cat=(g.groupName||'').trim();
+          let head='';
+          if(cat && cat!==lastCat){
+            const catCurr=(g.currName)||'';
+            head='<tr class="mallCatRow"><td colspan="9">'+esc(cat)
+                +(catCurr?'<span class="mini">'+esc(catCurr)+'</span>':'')+'</td></tr>';
+            lastCat=cat;
+          }
           const periodSel = `
             <select class="mallPeriod" data-mid="${esc(mid)}" data-tid="${esc(g.targetId)}">
               <option value="daily"${it.period==='daily'?' selected':''}>每天</option>
@@ -1723,12 +1775,12 @@ function renderMall(st){
           const enabledChk = `
             <label style="margin:0"><input type="checkbox" class="mallEnabled" data-mid="${esc(mid)}" data-tid="${esc(g.targetId)}"${enabled?' checked':''}></label>`;
           const buyBtn = canBuy
-            ? '<button class="mallBuyOne" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'" data-itemid="'+esc(g.itemId||'')+'" data-name="'+esc(g.name||'')+'" data-price="'+esc(String(g.price||''))+'">购买</button>'
+            ? '<button class="mallBuyOne" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'" data-itemid="'+esc(g.itemId||'')+'" data-name="'+esc(g.name||'')+'" data-price="'+esc(String(g.price==null?'':g.price))+'">购买</button>'
             : '<span class="tag">已达上限</span>';
-          return '<tr>'
+          return head+'<tr>'
             +'<td style="width:26px"><input type="checkbox" class="mallRow" data-mid="'+esc(mid)+'" data-tid="'+esc(g.targetId)+'"></td>'
             +'<td>'+esc(g.name||g.itemId||'-')+' <span class="mini">'+esc(g.targetId||'')+'</span></td>'
-            +'<td class="mini">'+esc(String(g.price||'-'))+'</td>'
+            +'<td class="mini">'+mallPriceCell(g)+'</td>'
             +'<td class="mini">'+esc(limitText)+'</td>'
             +'<td class="mini">'+periodSel+'</td>'
             +'<td class="mini">'+maxPriceInp+'</td>'
@@ -1736,7 +1788,7 @@ function renderMall(st){
             +'<td class="mini">'+enabledChk+'</td>'
             +'<td>'+buyBtn+'</td>'
             +'</tr>';
-        }).join('')
+        }).join(''); })()
         +'</tbody></table>':'<div class="empty">没有商品</div>'))
       +'</div>'   // /mallBody
       +'</div>';  // /card
@@ -1796,19 +1848,35 @@ function renderMall(st){
   applyFold();
 }
 
+function mallPriceCell(g){
+  // 价格显示: "1800 炼金点数"(单) / "1800 炼金点数 ⏎ 6000 联盟荣誉"(联盟商店双价)
+  const p=(g.price==null||g.price==='')?'-':String(g.price);
+  const c1=g.currName||'';
+  const c2=g.currName2||'';
+  let s=esc(p)+(c1?'<span class="mini">'+esc(c1)+'</span>':'');
+  if(g.price2!=null&&g.price2!==''){
+    s+='<br>'+esc(String(g.price2))+(c2?'<span class="mini">'+esc(c2)+'</span>':'');
+  }
+  return s;
+}
+
 function cok_mall_meta(){
   // 从页面数据或默认表返回商城元数据
+  // ⚠ 兜底表必须和 cok/core/cok_mall.py 的 MALLS 一致(名字有据可查:
+  //   客户端 Lua + 语言表 + 线上实测), 否则后端没加载上就会显示旧名。
   const st=S.state;
   return (st&&st.mall&&st.mall.malls)||{
-    '15':{name:'道具商城',desc:'mallId 15 · 206 商品'},
+    '15':{name:'道具商城',desc:'主商城 · mallId 15'},
+    '124':{name:'粉尘商店',desc:'宝石粉尘兑换 · mallId 124'},
     '125':{name:'积分商城',desc:'积分好礼 · mallId 125'},
-    '128':{name:'联盟商店',desc:'联盟积分商品 · mallId 128'},
-    '132':{name:'刷新商店',desc:'带刷新时间 · mallId 132'},
-    '139':{name:'分页商店',desc:'分页商品 · mallId 139'},
+    '128':{name:'霸主币商店',desc:'霸主币兑换 · mallId 128'},
+    '132':{name:'不稳定商店',desc:'不稳定智慧原子/力量因子 · mallId 132'},
+    '134':{name:'龙塔商店',desc:'龙塔试炼币兑换 · mallId 134'},
+    '139':{name:'联盟商店',desc:'联盟积分/荣誉 + 职业点数 · mallId 139'},
     '145':{name:'积分商店',desc:'score 货币 · mallId 145'},
-    '146':{name:'商店146',desc:'mallId 146'},
-    '147':{name:'商店147',desc:'带刷新 · mallId 147'},
-    '148':{name:'商店148',desc:'带刷新 · mallId 148'},
+    '146':{name:'深渊币商店',desc:'深渊币兑换 · mallId 146'},
+    '147':{name:'竞猜币商店',desc:'竞猜币兑换 · mallId 147'},
+    '148':{name:'狂欢纪念币商店',desc:'狂欢纪念币兑换 · mallId 148'},
   };
 }
 
@@ -3541,6 +3609,8 @@ $('banner').addEventListener('click',(e)=>{
   if(st && st.settings){ SETTINGS=st.settings||{}; applySettings(); }
   // 读取可用兵种(下拉数据)
   await loadArmyChoices();
+  // 静态元数据(野怪等级表): 进页面取一次, 不随轮询重发
+  loadMeta();
   // 扫描历史(展开「扫描历史」时也会刷新)
   loadScanHistory();
   const histBox=$('scanHistory');

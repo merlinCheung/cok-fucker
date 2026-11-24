@@ -3413,11 +3413,12 @@ class Engine(object):
                 # 背包快照拉取时间(秒): 前端据此显示"数据是刚拉的/还没拉"
                 "bag_at": (self.bag_snapshot or {}).get("at") or 0,
                 # 背包分类视图(保护罩/体力药水 + 总数): 前端背包卡片直接渲染
-                "bag": self._bag_view(),
+                # ⚠️ 体积: state 里**不带** items 全量(~155KB), 只给元数据 +
+                # shields/potions 小子集。背包 Tab 需要完整列表时按需拉 /api/bag。
+                "bag": self._bag_view(full=False),
                 # 编队预设(11 个, 对齐游戏) + 当前选中的
                 "squad_presets": self._squad_preset_list(),
                 "squad_preset": self.settings.get("squadPreset") or "",
-                "monster_levels": cok_hunt.load_levels(),
                 "queues": queues,
                 "shield": {
                     "end_ms": getattr(self.daemon, "shield_end_ms", 0),
@@ -4198,20 +4199,30 @@ class Engine(object):
                         and int(it.get("count") or 0) > 0])
         return True, {"total": len(items), "shield": n_shield, "at": now}
 
-    def _bag_view(self):
+    def _bag_view(self, full=True):
         """背包快照视图(给前端背包抽屉): **全量道具列表**。
 
         数据来自 login.init 快照(内存/落盘), 按账号隔离。每件带:
           itemId / name(中文表, 缺就"道具 <id>") / count / cat(分类)
         分类: shield=保护罩, stamina=体力药水, 其余按数量归 other。
         另外保留 shields/potions 两个子列表, 开罩下拉和喝药逻辑直接复用。
+
+        ⚠️ 体积优化(2026-11-24): `items` 全量列表单账号可达 ~155KB, 是
+        `/api/state` 最大的一块。但它**只在背包 Tab 用**, 而 shields/potions
+        子集别处(开罩下拉/喝药)也要。所以:
+          * `full=False`(给 `/api/state`): **不带 items**, 只留元数据 +
+            shields/potions, 省掉每轮那 155KB;
+          * `full=True`(给按需 `/api/bag`): 带完整 items。
         """
         snap = self.bag_snapshot or {}
         items = snap.get("items") or []
         at = int(snap.get("at") or 0)
         if not items:
-            return {"at": at, "total": 0, "items": [], "shields": [], "potions": [],
-                    "loaded": False, "refreshing": bool(self._bag_refreshing)}
+            out = {"at": at, "total": 0, "shields": [], "potions": [],
+                   "loaded": False, "refreshing": bool(self._bag_refreshing)}
+            if full:
+                out["items"] = []
+            return out
         specs = self._shield_specs()
         bag_items, shields, potions = [], [], []
         for it in items:
@@ -4248,9 +4259,12 @@ class Engine(object):
         bag_items.sort(key=lambda x: (order.get(x["cat"], 9), -x["count"]))
         shields.sort(key=lambda x: x["count"], reverse=True)
         potions.sort(key=lambda x: -x.get("gain", 0))
-        return {"at": at, "total": len(bag_items), "items": bag_items,
-                "shields": shields, "potions": potions, "loaded": True,
-                "refreshing": bool(self._bag_refreshing)}
+        out = {"at": at, "total": len(bag_items),
+               "shields": shields, "potions": potions, "loaded": True,
+               "refreshing": bool(self._bag_refreshing)}
+        if full:
+            out["items"] = bag_items
+        return out
 
     def _load_bag_from_disk(self):
         """启动/切账号后, 从磁盘加载上次拉到的背包快照到内存。
