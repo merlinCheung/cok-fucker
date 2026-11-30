@@ -1,0 +1,38 @@
+#!/usr/bin/expect -f
+set timeout 120
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set deploy_dir "/root/cok-deploy"
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    /Users/a1234/workspace/me/cok/probe_db_write.py $user@$host:/tmp/probe_db_write.py
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== platform.db 文件信息(mtime / 大小 / 权限) ==='; ls -la $deploy_dir/cok/data/platform.db\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 探针: cok_store 落库是否持久 ==='; cd $deploy_dir && COK_DATA_ROOT=$deploy_dir/cok/data COK_RESOURCES_DIR=$deploy_dir/cok/resources python3 /tmp/probe_db_write.py 2>&1\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 探针写入后 platform.db mtime 变没变 ==='; ls -la $deploy_dir/cok/data/platform.db\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 服务启动日志: 有没有回退内存库 / DB 写错 ==='; journalctl -u cok-console --no-pager --since '2026-11-25 15:07' | grep -iE '内存库|memory|退回|只读|read-only|readonly|database|locked|sqlite|无法|权限|denied' | tail -20 || echo '(无相关日志)'\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

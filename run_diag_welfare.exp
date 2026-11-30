@@ -1,0 +1,40 @@
+#!/usr/bin/expect -f
+set timeout 120
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set deploy_dir "/root/cok-deploy"
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    /Users/a1234/workspace/me/cok/diag_welfare.py $user@$host:/tmp/diag_welfare.py
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== 各号自动化开关(autoWelfare 等) ====='\r"
+expect -re "root@.*(#|\\$) "
+send "python3 /tmp/diag_welfare.py 2>&1\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== 近20分钟: 每个号(按端口)成功轮询 vs 让出/占用 ====='\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --no-pager --since -20min | grep -c '自动打怪占用连接' | xargs echo '  自动打怪占用让出:'\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --no-pager --since -20min | grep -c 'welfare' | xargs echo '  welfare事件:'\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --no-pager --since -20min | grep -oE 'hunt_[a-z]+' | sort | uniq -c\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

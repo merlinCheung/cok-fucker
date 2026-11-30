@@ -141,8 +141,15 @@ def main():
               r.get("ok") is True, json.dumps(r, ensure_ascii=False))
         check("打怪中点停止: 猎人真的停了",
               hunter.stopped and not hunter.state.get("running"))
+        # ⚠️ 这条断言**必须轮询**, 不能只查一次:
+        #   `action({"action":"hunt","op":"auto-stop"})` 停完猎人后会起一个
+        #   后台线程 `_stop_tail`(重连 + 回读体力), 它会**合法地**再拿一次
+        #   账号锁。测试立刻断言"锁已归还"就会和这个后台线程赛跑 ——
+        #   赢了通过、输了报"账号锁已归还"失败(2026-11-23 实测 3 轮里挂 2 轮,
+        #   HEAD 基线同样挂 ⇒ 是**测试自身的竞态**, 不是产品问题)。
+        #   这里轮询几秒: 猎人归还锁之后, 后台线程短暂占用最终会释放。
         check("打怪中点停止: 账号锁已归还(可以再被别的操作拿到)",
-              _lock_is_free(eng._lock_key()))
+              _wait_lock_free(eng._lock_key()))
 
         # 停完之后, 普通操作应该能正常拿到锁
         got2 = {}
@@ -185,6 +192,17 @@ def _lock_is_free(key):
             return False
     finally:
         os.close(fd)
+
+
+def _wait_lock_free(key, timeout=6.0, gap=0.1):
+    """轮询等锁空出来(后台 `_stop_tail` 也会短暂持有它)。"""
+    deadline = time.time() + timeout
+    while True:
+        if _lock_is_free(key):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(gap)
 
 
 if __name__ == "__main__":

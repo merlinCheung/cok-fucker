@@ -418,6 +418,16 @@ internal object SnapshotParser {
                 }
             }
         }.orEmpty()
+        // ★ 保护罩「快到期自动续时」的配置与状态(2026-11-25)
+        val shieldAutoRefreshJson = shield.optJSONObject("auto_refresh") ?: JSONObject()
+        val shieldAutoRefresh = ShieldAutoRefresh(
+            enabled = shieldAutoRefreshJson.optBoolean("enabled"),
+            beforeMinutes = shieldAutoRefreshJson.optInt("before_minutes").coerceIn(0, 1440),
+            slot = shieldAutoRefreshJson.optInt("slot").coerceIn(0, 3),
+            leftSeconds = shieldAutoRefreshJson.optLong("left_seconds").coerceAtLeast(0L),
+            lastNote = shieldAutoRefreshJson.optString("last_note"),
+            lastResult = shieldAutoRefreshJson.optString("last_result"),
+        )
         val queues = json.optJSONArray("queues")?.let { array ->
             buildList {
                 for (index in 0 until array.length()) {
@@ -580,6 +590,7 @@ internal object SnapshotParser {
                 assistAutoCostly = settings.optBoolean("assistAutoCostly"),
             ),
             shieldSlots = shieldSlots,
+            shieldAutoRefresh = shieldAutoRefresh,
             runningQueues = queues,
             speedupItems = items,
             huntDataAvailable = hasHuntData,
@@ -601,6 +612,10 @@ internal object SnapshotParser {
                 squads = squads,
                 autoStamina = if (hunting) hunter.optBoolean("auto_stamina") else settings.optBoolean("huntAutoStamina"),
                 staminaPotions = hunter.optInt("stamina_potions"),
+                // 体力阈值自动启停: 设置项(与猎人运行态无关, 一直从 settings 读)
+                staminaAuto = settings.optBoolean("huntStaminaAuto"),
+                staminaAutoStart = settings.optInt("huntStaminaAutoStart").coerceIn(0, 1000),
+                staminaAutoStop = settings.optInt("huntStaminaAutoStop").coerceIn(0, 1000),
             ),
             sky = SkyStatus(
                 stateText = sky.optString("state_text").ifBlank { "尚未读取探索状态" },
@@ -706,6 +721,23 @@ internal object SnapshotParser {
                             contribute = item.opt("contribute")?.toString().orEmpty(),
                             progress = item.opt("progress")?.toString().orEmpty(),
                             available = available,
+                            lackRes = item.optBoolean("lackRes"),
+                        ),
+                    )
+                }
+            }
+        }.orEmpty()
+        val targets = json.optJSONArray("donateTargetsList")?.let { array ->
+            buildList {
+                for (index in 0 until array.length()) {
+                    val item = array.optJSONObject(index) ?: continue
+                    add(
+                        AllianceDonateTarget(
+                            scienceId = item.optString("scienceId"),
+                            level = item.optInt("level"),
+                            star = item.optInt("star"),
+                            percent = item.optInt("percent"),
+                            researching = item.optBoolean("researching"),
                         ),
                     )
                 }
@@ -725,6 +757,8 @@ internal object SnapshotParser {
             donateReady = json.optBoolean("donateReady"),
             donateReason = json.optString("donateReason"),
             donateTiers = tiers,
+            donateTargets = json.optInt("donateTargets"),
+            donateTargetsList = targets,
             taskAcceptLeft = summary.optInt("taskAcceptLeft"),
             taskPublishLeft = summary.optInt("taskPublishedLeft"),
             publishedTasks = task.optJSONArray("published")?.length() ?: 0,

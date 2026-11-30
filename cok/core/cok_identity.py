@@ -216,18 +216,39 @@ def missing_fields(x):
     老导入包里没有是正常的(见 cok_client.py:670)。
     """
     acc = for_client(x)
-    need = ("gameUid", "pfId", "pf", "buildCode", "host", "port", "zn")
+    # ⚠ **官方 cn1 包(微博/微信登录)的 pfId / platformToken 合法为空** ——
+    #   真机 LoginCommand 里 pfId 字段就是空的, 身份靠 uuid + gameUid + deviceId,
+    #   pf 固定 "cn1"(2026-11-27 真机 trace 实测, 实测能登录成功)。
+    #   硬要求这两个字段 -> 号被判"凭据不完整" -> 引擎静默改用内置账号 ->
+    #   **跑的是另一个号**(同 2026-10-31 果盘那次坑)。
+    # ⚠ pf 要从**原始账号**取: for_client() 里空值不覆盖模板, 合并后的 pf 可能
+    #   已被模板改成别的值, 判断就失真了。
+    raw = resolve(x)
+    pf = str((raw or {}).get("pf") or acc.get("pf") or "").strip()
+    is_cn1 = pf in ("cn1", "cn_cn1")
+    need = ("gameUid", "pf", "buildCode", "host", "port", "zn")
+    if not is_cn1:
+        need = need + ("pfId",)
     miss = [k for k in need if not acc.get(k)]
     # 真·身份字段(缺了会登录失败 / 换号串号)
-    for k in ("signCode", "uuid", "deviceId", "platformToken"):
+    ident = ("signCode", "uuid", "deviceId")
+    if not is_cn1:
+        ident = ident + ("platformToken",)
+    for k in ident:
         v = acc.get(k)
         if not v or _accounts.is_placeholder(v):
             miss.append(k)
     # 其它字段只要是占位符也算缺(模板里的 "<...>" 不是真值)
     # ⚠️ `parseRegisterId` 例外: 它是安装注册标记, 不是凭据,
     #    CokClient 登录前会自己生成 UUID(cok_client.py:670), 老包没这字段很正常。
+    # ⚠️ cn1 官方包的 pfId / platformToken 本来就是空的: 模板里的占位符
+    #    不算缺(否则永远补不齐)。
+    if is_cn1:
+        skip_placeholder = ("pfId", "platformToken")
+    else:
+        skip_placeholder = ()
     for k, v in (acc or {}).items():
-        if k in miss or k == "parseRegisterId":
+        if k in miss or k == "parseRegisterId" or k in skip_placeholder:
             continue
         if _accounts.is_placeholder(v):
             miss.append(k)

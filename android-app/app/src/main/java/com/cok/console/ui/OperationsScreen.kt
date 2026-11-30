@@ -80,7 +80,9 @@ fun OperationsScreen(
     onSetAutomation: (String, Boolean, String) -> Unit,
     onSaveAutomationPolicy: (Boolean, String, Int, Int, String, Int, Int, Int) -> Unit,
     onRecheckAutomation: (String) -> Unit,
-    onSaveHuntPlan: (Int, Int, Int, Int, Int, Boolean) -> Unit,
+    onSaveHuntPlan: (Int, Int, Int, Int, Int, Boolean, Boolean, Int, Int) -> Unit,
+    /** 保存保护罩「快到期自动续时」: (开关, 阈值分钟, 槽位)。 */
+    onSaveShieldAutoRefresh: (Boolean, Int, Int) -> Unit,
     onUseShield: (ShieldSlot, ShieldItem) -> Unit,
     onStartHunt: (Int, Int, Int, Int, Int, Boolean) -> Unit,
     onStopHunt: () -> Unit,
@@ -104,6 +106,10 @@ fun OperationsScreen(
     var huntMaxKills by remember(operations?.hunt?.maxKills) { mutableIntStateOf(operations?.hunt?.maxKills ?: 0) }
     var huntMix by remember(operations?.hunt?.mix) { mutableIntStateOf(operations?.hunt?.mix ?: 1) }
     var huntAutoStamina by remember(operations?.hunt?.autoStamina) { mutableStateOf(operations?.hunt?.autoStamina ?: false) }
+    // 体力阈值自动启停: 体力 ≥ 开启线自动开打怪, 掉到停止线以下自动停
+    var huntStaminaAuto by remember(operations?.hunt?.staminaAuto) { mutableStateOf(operations?.hunt?.staminaAuto ?: false) }
+    var huntStaminaAutoStart by remember(operations?.hunt?.staminaAutoStart) { mutableIntStateOf(operations?.hunt?.staminaAutoStart ?: 100) }
+    var huntStaminaAutoStop by remember(operations?.hunt?.staminaAutoStop) { mutableIntStateOf(operations?.hunt?.staminaAutoStop ?: 50) }
     var costlyAssist by remember { mutableStateOf(false) }
     var rallyLevel by remember { mutableIntStateOf(0) }
     var rallyTarget by remember { mutableIntStateOf(0) }
@@ -187,7 +193,11 @@ fun OperationsScreen(
                 SafetyCard(
                     operations = operations,
                     busy = operationBusy,
+                    savingShieldAutoRefresh = ui.automationSettingInFlight == "shield-auto-refresh",
                     onUseShield = { slot, item -> confirm = ConfirmOperation.UseShield(slot, item) },
+                    onSaveShieldAutoRefresh = { on, minutes, slot ->
+                        onSaveShieldAutoRefresh(on, minutes, slot)
+                    },
                 )
             }
             item {
@@ -219,6 +229,9 @@ fun OperationsScreen(
                     maxKills = huntMaxKills,
                     mix = huntMix,
                     autoStamina = huntAutoStamina,
+                    staminaAuto = huntStaminaAuto,
+                    staminaAutoStart = huntStaminaAutoStart,
+                    staminaAutoStop = huntStaminaAutoStop,
                     busy = operationBusy,
                     onLevelChange = { huntLevel = it },
                     onSquadsChange = { huntSquads = it },
@@ -226,9 +239,15 @@ fun OperationsScreen(
                     onMaxKillsChange = { huntMaxKills = it },
                     onMixChange = { huntMix = it },
                     onAutoStaminaChange = { huntAutoStamina = it },
+                    onStaminaAutoChange = { huntStaminaAuto = it },
+                    onStaminaAutoStartChange = { huntStaminaAutoStart = it },
+                    onStaminaAutoStopChange = { huntStaminaAutoStop = it },
                     saving = ui.automationSettingInFlight == "hunt-plan",
                     onSavePlan = {
-                        onSaveHuntPlan(huntLevel, huntSoldiers, huntSquads, huntMaxKills, huntMix, huntAutoStamina)
+                        onSaveHuntPlan(
+                            huntLevel, huntSoldiers, huntSquads, huntMaxKills, huntMix, huntAutoStamina,
+                            huntStaminaAuto, huntStaminaAutoStart, huntStaminaAutoStop,
+                        )
                     },
                     onStart = { confirm = ConfirmOperation.StartHunt },
                     onStop = onStopHunt,
@@ -499,7 +518,7 @@ private fun AutomationRules(
         )
         AutomationToggle(
             title = "联盟自动捐献",
-            detail = "随机挑一个可捐档位捐献给正在研究的联盟科技；进度满就停，不会花金币重置科技",
+            detail = "轮转给所有没攒满的联盟科技捐献（在研的排最前）；单个科技捐不了就换下一个，撞上冷却就停，不会花金币重置科技",
             settingKey = "allianceDonate",
             enabled = settings?.allianceDonate == true,
             updatingKey = updatingKey,
@@ -846,10 +865,17 @@ private fun DailyActions(inFlight: QuickAction?, operationBusy: Boolean, onActio
 private fun SafetyCard(
     operations: OperationsSnapshot?,
     busy: String?,
+    savingShieldAutoRefresh: Boolean,
     onUseShield: (ShieldSlot, ShieldItem) -> Unit,
+    onSaveShieldAutoRefresh: (Boolean, Int, Int) -> Unit,
 ) {
     val protected = operations?.shieldActive == true
     var showManualShield by rememberSaveable(protected) { mutableStateOf(!protected) }
+    // ★ 保护罩「快到期自动续时」(2026-11-25)
+    val autoRefresh = operations?.shieldAutoRefresh ?: ShieldAutoRefresh()
+    var autoRefreshOn by remember(autoRefresh.enabled) { mutableStateOf(autoRefresh.enabled) }
+    var autoRefreshMinutes by remember(autoRefresh.beforeMinutes) { mutableIntStateOf(autoRefresh.beforeMinutes) }
+    var autoRefreshSlot by remember(autoRefresh.slot) { mutableIntStateOf(autoRefresh.slot) }
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
             .background(if (protected) CokPalette.surface else CokPalette.err.copy(alpha = .12f))
@@ -868,6 +894,59 @@ private fun SafetyCard(
             lineHeight = 16.sp,
         )
         val configuredSlots = operations?.shieldSlots.orEmpty().filter { it.items.isNotEmpty() }
+        // ★ 保护罩「快到期自动续时」: 定时检查, 罩快到期就自动用道具续上。
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("快到期自动续时", color = CokPalette.fg, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text("剩余时间低于阈值就自动用保护罩道具续上（会消耗道具）", color = CokPalette.dim2, fontSize = 11.sp)
+            }
+            Switch(checked = autoRefreshOn, onCheckedChange = { autoRefreshOn = it })
+        }
+        if (autoRefreshOn) {
+            Spacer(Modifier.height(8.dp))
+            NumericStepper(
+                "剩余多少分钟就续",
+                autoRefreshMinutes,
+                0,
+                1440,
+                5,
+                { autoRefreshMinutes = it },
+                valueText = if (autoRefreshMinutes == 0) "不启用" else "$autoRefreshMinutes 分钟",
+            )
+            Spacer(Modifier.height(8.dp))
+            NumericStepper(
+                "用哪个槽位",
+                autoRefreshSlot,
+                0,
+                3,
+                1,
+                { autoRefreshSlot = it },
+                valueText = if (autoRefreshSlot == 0) "跟随开罩槽位" else "槽位 $autoRefreshSlot",
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = { onSaveShieldAutoRefresh(autoRefreshOn, autoRefreshMinutes, autoRefreshSlot) },
+                enabled = !savingShieldAutoRefresh && busy == null,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(8.dp),
+            ) { LoadingLabel("保存自动续时设置", savingShieldAutoRefresh, CokPalette.accentText) }
+            Text(
+                "用网页/高级控制台里「开启保护罩」配好的道具来续；阈值要小于道具时长，否则会反复续、白烧道具。",
+                color = CokPalette.dim2,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+            )
+            if (autoRefresh.lastNote.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    autoRefresh.lastNote,
+                    color = if (autoRefresh.lastResult == "failed") CokPalette.warn else CokPalette.dim2,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+        }
         if (configuredSlots.isNotEmpty()) {
             Spacer(Modifier.height(12.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1075,6 +1154,9 @@ private fun HuntCard(
     maxKills: Int,
     mix: Int,
     autoStamina: Boolean,
+    staminaAuto: Boolean,
+    staminaAutoStart: Int,
+    staminaAutoStop: Int,
     busy: String?,
     onLevelChange: (Int) -> Unit,
     onSquadsChange: (Int) -> Unit,
@@ -1082,6 +1164,9 @@ private fun HuntCard(
     onMaxKillsChange: (Int) -> Unit,
     onMixChange: (Int) -> Unit,
     onAutoStaminaChange: (Boolean) -> Unit,
+    onStaminaAutoChange: (Boolean) -> Unit,
+    onStaminaAutoStartChange: (Int) -> Unit,
+    onStaminaAutoStopChange: (Int) -> Unit,
     saving: Boolean,
     onSavePlan: () -> Unit,
     onStart: () -> Unit,
@@ -1158,6 +1243,40 @@ private fun HuntCard(
                 Switch(checked = autoStamina, onCheckedChange = { onAutoStaminaChange(it) })
             }
             Spacer(Modifier.height(10.dp))
+            // ★ 体力阈值自动启停(2026-11-25):
+            //   体力 ≥ 开启线 ⇒ 自动开始打怪; 体力 < 停止线 ⇒ 自动停止打怪。
+            //   两个阈值可以单独填(0 = 那一侧不启用); 停止线必须小于开启线,
+            //   否则会「刚开就停」反复重启 —— 服务端保存时会自动把另一边拉回合法区间。
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("体力阈值自动启停", color = CokPalette.fg, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text("体力够了自动开打怪，打到线以下自动停（停线要小于开线）", color = CokPalette.dim2, fontSize = 11.sp)
+                }
+                Switch(checked = staminaAuto, onCheckedChange = { onStaminaAutoChange(it) })
+            }
+            if (staminaAuto) {
+                Spacer(Modifier.height(8.dp))
+                NumericStepper(
+                    "自动开(体力 ≥)",
+                    staminaAutoStart,
+                    0,
+                    1000,
+                    10,
+                    onStaminaAutoStartChange,
+                    valueText = if (staminaAutoStart == 0) "不自动开" else "$staminaAutoStart",
+                )
+                Spacer(Modifier.height(8.dp))
+                NumericStepper(
+                    "自动停(体力 <)",
+                    staminaAutoStop,
+                    0,
+                    1000,
+                    10,
+                    onStaminaAutoStopChange,
+                    valueText = if (staminaAutoStop == 0) "不自动停" else "$staminaAutoStop",
+                )
+            }
+            Spacer(Modifier.height(10.dp))
             Text(
                 "单轮最多派 $squads 队，理论消耗约 ${squads * HUNT_STAMINA_COST} 点体力；实际以游戏结算为准。",
                 color = CokPalette.dim2,
@@ -1191,7 +1310,8 @@ private fun HuntCard(
             Text(
                 if (dataAvailable) {
                     "默认计划：等级 $level · $squads 队 · 每队 $soldiersPerSquad 人 · 每队 ${if (mix <= 1) "1 种兵" else "$mix 种兵"}${if (maxKills == 0) " · 不限击杀" else " · 最多 $maxKills 只"}" +
-                        (if (autoStamina) " · 体力不足自动喝药水" else "")
+                        (if (autoStamina) " · 体力不足自动喝药水" else "") +
+                        (if (staminaAuto) staminaAutoSummary(staminaAutoStart, staminaAutoStop) else "")
                 } else {
                     "体力与打怪配置暂未同步${unavailableReason.takeIf { it.isNotBlank() }?.let { "：$it" } ?: "，请刷新后再试"}"
                 },
@@ -1284,6 +1404,11 @@ private fun HuntProgress(hunt: HuntStatus?) {
     if (status.staminaPotions > 0) {
         Spacer(Modifier.height(4.dp))
         Text("已喝体力药水 ${status.staminaPotions} 瓶", color = CokPalette.accentText, fontSize = 11.sp)
+    }
+    // ★ 体力阈值自动启停: 运行中也让用户看见"掉到多少就自动停"
+    if (status.staminaAuto && status.staminaAutoStop > 0) {
+        Spacer(Modifier.height(4.dp))
+        Text("体力低于 ${status.staminaAutoStop} 将自动停止打怪", color = CokPalette.dim2, fontSize = 11.sp)
     }
     if (status.squads.isNotEmpty()) {
         Spacer(Modifier.height(12.dp))
@@ -1769,14 +1894,26 @@ private fun AllianceCard(
             )
         }
         alliance.donateTiers.forEach { tier ->
-            val mark = when (tier.available) {
-                true -> "可捐"
-                false -> "不可捐"
-                null -> "默认"
+            val mark = when {
+                tier.lackRes -> "资源不足"
+                tier.available == true -> "可捐"
+                tier.available == false -> "不可捐"
+                else -> "默认"
             }
             Text(
                 "${tier.name} · ${tier.resource} ×${tier.amount} → 贡献 ${tier.contribute}" +
                     " / 进度 ${tier.progress} · $mark",
+                color = CokPalette.dim2, fontSize = 11.sp,
+            )
+        }
+        // 可捐目标: 进度没攒满的科技都能捐(不只是在研那一个)
+        if (alliance.donateTargets > 0) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "可捐科技 ${alliance.donateTargets} 个 · " +
+                    alliance.donateTargetsList.take(6).joinToString("、") {
+                        "${it.scienceId}(${it.percent}%" + (if (it.researching) "·在研" else "") + ")"
+                    },
                 color = CokPalette.dim2, fontSize = 11.sp,
             )
         }
@@ -1914,6 +2051,15 @@ private fun huntConfirmation(
 }
 
 private const val HUNT_STAMINA_COST = 9
+
+/** 体力阈值自动启停的一句话摘要(给"默认计划"那行用)。 */
+private fun staminaAutoSummary(start: Int, stop: Int): String {
+    val bits = mutableListOf<String>()
+    if (start > 0) bits += "体力 ≥ $start 自动开"
+    if (stop > 0) bits += "体力 < $stop 自动停"
+    if (bits.isEmpty()) return " · 体力阈值自动启停已开(未设阈值)"
+    return " · " + bits.joinToString("，")
+}
 
 private fun rallyConfirmation(
     target: RallyTarget?,

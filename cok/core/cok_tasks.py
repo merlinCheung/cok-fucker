@@ -59,6 +59,21 @@ def task(spec: TaskSpec) -> TaskSpec:
     return spec
 
 
+def task_fn(label, fn):
+    """把 `lambda eng: ...` 包成**有名字**的函数。
+
+    ⚠️ 2026-11-25: 注册表里的任务原先全是裸 lambda, `__name__` 是 `<lambda>`,
+    任务一炸日志只说 "[!] <lambda> 失败: ..." —— 线上排障时完全看不出是哪个
+    任务(当时 8 个任务轮流出错, 刷了 8202 行同一个 `<lambda>`)。
+    ⇒ 这里统一包一层, 名字 = 任务显示名, 日志立刻可读。
+    """
+    def wrapper(eng):
+        return fn(eng)
+    wrapper.__name__ = label
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
 def ledger_key(period: str, periods: dict) -> str:
     """按周期取账本键。`periods` 来自 `Engine._task_periods(server_date)`:
     `{"day": "2026-11-24", "week": "2026-W47", "month": "2026-11"}`。
@@ -190,7 +205,17 @@ def run_task(engine, spec: TaskSpec):
     managed=True(商城):这里接管闸门 + 记账(修 P2)。
     """
     if not spec.managed:
-        return engine._safe_tick(spec.fn)
+        # ⚠️⚠️ **2026-11-25 修(线上瘫了 24 小时)**:
+        #   `_safe_tick` 内部是 `fn(*args, **kw)` —— **不传 engine**。
+        #   改造前这里传的是**绑定方法** `self._dock_tick`(自带 self), 所以没事;
+        #   改成声明式注册表后 fn 变成 `lambda eng: ...`(要 engine),
+        #   少传一个参数 ⇒ **每个非 managed 任务每轮都抛**
+        #   "missing 1 required positional argument: 'eng'"。
+        #   ⇒ 线上港口/天空之境/福利/积分/联盟/领地/面板 7 个自动任务
+        #     从 11-24 11:29 调度层上线起就全瘫了(日志里 8202 行 `<lambda> 失败`),
+        #     只有商城(managed=True, 直接 `spec.fn(engine)`)还在跑。
+        #   ⇒ 这里**显式把 engine 传进去**。
+        return engine._safe_tick(spec.fn, engine)
 
     allow, reason = gate(engine, spec)
     if not allow:
@@ -222,24 +247,40 @@ def register_default_tasks():
     """
     REGISTRY.clear()
     task(TaskSpec(key="dock_tick", label="港口",
-                  fn=lambda eng: eng._dock_tick(), every=300, write=True))
+                  fn=task_fn("港口", lambda eng: eng._dock_tick()),
+                  every=300, write=True))
     task(TaskSpec(key="sky_tick", label="天空之境",
-                  fn=lambda eng: eng._sky_tick(), every=300, write=True))
+                  fn=task_fn("天空之境", lambda eng: eng._sky_tick()),
+                  every=300, write=True))
     task(TaskSpec(key="welfare_tick", label="福利中心",
-                  fn=lambda eng: eng._welfare_tick(), every=300, write=True))
+                  fn=task_fn("福利中心", lambda eng: eng._welfare_tick()),
+                  every=300, write=True))
     task(TaskSpec(key="score_tick", label="积分商城",
-                  fn=lambda eng: eng._score_tick(), every=300, write=True))
+                  fn=task_fn("积分商城", lambda eng: eng._score_tick()),
+                  every=300, write=True))
     # 商城:唯一 managed 任务 —— run_task 给它套上闸门(修 P2),
     # 幂等/周期/时段都在 _mall_tick 体内靠账本实现。
     task(TaskSpec(key="mall_auto_buy", label="商城自动购买",
-                  fn=lambda eng: eng._mall_tick(), every=300, write=True,
+                  fn=task_fn("商城自动购买", lambda eng: eng._mall_tick()),
+                  every=300, write=True,
                   period="daily", not_before="08:00", managed=True))
     task(TaskSpec(key="alliance_tick", label="联盟面板",
-                  fn=lambda eng: eng._alliance_tick(), every=300,
-                  period="none", write=False))
+                  fn=task_fn("联盟面板", lambda eng: eng._alliance_tick()),
+                  every=300, period="none", write=False))
     task(TaskSpec(key="assist_auto_tick", label="领地一键完成",
-                  fn=lambda eng: eng._assist_auto_tick(), every=300, write=True))
+                  fn=task_fn("领地一键完成", lambda eng: eng._assist_auto_tick()),
+                  every=300, write=True))
     task(TaskSpec(key="assist_panel_tick", label="一键完成面板",
-                  fn=lambda eng: eng._assist_panel_tick(), every=300,
-                  period="none", write=False))
+                  fn=task_fn("一键完成面板", lambda eng: eng._assist_panel_tick()),
+                  every=300, period="none", write=False))
+    # ★ 保护罩「快到期自动续时」(2026-11-25): 定时检查罩的剩余时间,
+    #   低于用户阈值就自动用背包里的保护罩道具续上。
+    #   间隔默认 300 秒(5 分钟); 用户可以在「定时任务」里覆盖得更密。
+    #   ⚠️ managed=False: 闸门与记账在 tick 体内自理(跟其它 tick 同构)——
+    #   这个任务是"按需续时"(不是每天一次), 用 daily 账本会把第二天挡掉。
+    task(TaskSpec(key="shield_refresh_tick", label="保护罩自动续时",
+                  fn=task_fn("保护罩自动续时", lambda eng: eng._shield_refresh_tick()),
+                  every=300,
+                  enabled_key="shieldAutoRefresh", write=True,
+                  period="none", managed=False))
     return REGISTRY

@@ -136,6 +136,14 @@
   .iconBtn{padding:6px;width:32px;height:32px;justify-content:center}
   .iconBtn svg{width:16px;height:16px}
   .onlyMobile{display:none}
+  /* 炫酷视图入口: 顶栏里跳 /neo。做成霓虹小胶囊, 和赛博看板呼应;
+     仅此一处视觉特例, 不影响其余顶栏按钮。 */
+  .neoEntry{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;
+        font-size:var(--fs-sm);font-weight:600;text-decoration:none;white-space:nowrap;cursor:pointer;
+        color:#eafcff;border:1px solid #2ff3ff;
+        background:linear-gradient(135deg,rgba(47,243,255,.18),rgba(255,45,155,.18));
+        box-shadow:0 0 14px -3px rgba(47,243,255,.7);transition:box-shadow .16s,transform .16s}
+  .neoEntry:hover{box-shadow:0 0 18px -1px rgba(255,45,155,.8);transform:translateY(-1px)}
 
   main.main>.tabpane, .main{padding-bottom:0}
   .tabpane{padding:16px 20px 56px;max-width:1560px;width:100%;animation:fade .18s ease}
@@ -339,6 +347,10 @@
   .sqtable tr:last-child td{border-bottom:none}
   .sqrow{margin:2px 0}
   .sqrow select,.sqrow input{font-size:var(--fs-sm)}
+  /* 商城分类标题行(联盟商店/不稳定商店的页签) */
+  .sqtable tr.mallCatRow td{background:rgba(90,120,190,.10);font-weight:600;
+    color:var(--fg);padding:5px 6px;border-bottom:1px solid var(--line)}
+  .sqtable tr.mallCatRow td .mini{margin-left:6px;font-weight:400}
 
   /* ============ 管理员面板(平台模式) ============ */
   /* 为什么单独一套: 管理面板要**常驻在页面上**(不是一次性的浮层) ——

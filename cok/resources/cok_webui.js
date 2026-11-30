@@ -80,6 +80,12 @@ const SET_FIELDS = [
   ['lvLow','inpLvLow'],['lvHigh','inpLvHigh'],
   ['perType','inpPerType'],['squads','inpSquads'],['huntMax','inpHuntMax'],
   ['huntMix','inpHuntMix'],['huntAutoStamina','chkHuntAutoStamina'],
+  ['huntStaminaAuto','chkHuntStaminaAuto'],
+  ['huntStaminaAutoStart','inpHuntStaminaStart'],
+  ['huntStaminaAutoStop','inpHuntStaminaStop'],
+  ['shieldAutoRefresh','chkShieldAutoRefresh'],
+  ['shieldAutoRefreshBefore','inpShieldAutoRefreshBefore'],
+  ['shieldAutoRefreshSlot','selShieldAutoRefreshSlot'],
   ['dockAutoReward','chkDockAutoReward'],['dockAutoSend','chkDockAutoSend'],
   ['autoWelfare','chkAutoWelfare'],
   ['skyAutoReward','chkSkyAutoReward'],['skyAutoExplore','chkSkyAutoExplore'],
@@ -96,8 +102,11 @@ async function saveSetting(k,v){
   try{
     const r=await api('/api/action',{action:'set-setting',key:k,value:v,seq:++SET_SEQ});
     // 服务端会把等级范围归一化(下限<=上限), 把归一化后的值同步回输入框
+    // 体力阈值也一样: 服务端保证「停止阈值 < 开启阈值」, 写一边会联动另一边。
     if(r && r.ok && r.settings){
-      for(const [kk,id] of [['lvLow','inpLvLow'],['lvHigh','inpLvHigh']]){
+      for(const [kk,id] of [['lvLow','inpLvLow'],['lvHigh','inpLvHigh'],
+                           ['huntStaminaAutoStart','inpHuntStaminaStart'],
+                           ['huntStaminaAutoStop','inpHuntStaminaStop']]){
         const nv=r.settings[kk];
         if(nv!==undefined && nv!==null && String(nv)!==String(SETTINGS[kk])){
           SETTINGS[kk]=nv;
@@ -105,6 +114,7 @@ async function saveSetting(k,v){
         }
       }
     }
+    if(r && r.ok && r.adjusted) toast(r.note||'体力阈值已联动调整');
   }catch(e){ toast('设置保存失败: '+k,'err'); }
 }
 function applySettings(){
@@ -114,6 +124,7 @@ function applySettings(){
     else { if(SETTINGS[k]!==undefined && SETTINGS[k]!==null) el.value=SETTINGS[k]; }
   }
   syncKickPolicyUI();
+  syncStaminaAutoUI();
   renderSquadPresetSelect(null);
   renderSquadRows();
 }
@@ -140,6 +151,17 @@ function bindSettings(){
       el.addEventListener('change', ()=>{ clearTimeout(timer); fire(); });
     }
   }
+  // 体力阈值: 总开关关掉时把两个阈值输入框置灰(免得以为填了就生效)
+  const saChk=$('chkHuntStaminaAuto');
+  if(saChk) saChk.addEventListener('change', syncStaminaAutoUI);
+}
+/* 体力阈值输入框的可用性跟着总开关走。 */
+function syncStaminaAutoUI(){
+  const chk=$('chkHuntStaminaAuto');
+  if(!chk) return;
+  const s=$('inpHuntStaminaStart'), p=$('inpHuntStaminaStop');
+  if(s) s.disabled=!chk.checked;
+  if(p) p.disabled=!chk.checked;
 }
 
 /* ---------------- API ---------------- */
@@ -1078,6 +1100,37 @@ function renderHunt(st){
       +(au.note?(' · '+esc(au.note)):'');
   }
   renderSquadProgress(au);
+  // ★ 体力阈值自动启停(2026-11-25): 把"此刻会发生什么"直接写出来 ——
+  //   体力达标但还没开 ⇒ "体力已达标, 下次巡检会自动开启";
+  //   体力不够        ⇒ "体力不足, 恢复后会自动开启";
+  //   正在打          ⇒ 显示停止线(掉到它下面就自动停)。
+  const saHint=$('staminaAutoHint');
+  if(saHint){
+    const saOn=!!SETTINGS.huntStaminaAuto;
+    const saStart=parseInt(SETTINGS.huntStaminaAutoStart||'0',10)||0;
+    const saStop=parseInt(SETTINGS.huntStaminaAutoStop||'0',10)||0;
+    if(!saOn){
+      saHint.textContent='体力阈值自动启停: 未开启';
+    }else{
+      const bits=[];
+      if(saStart>0) bits.push('体力 ≥ '+saStart+' 自动开打怪');
+      if(saStop>0) bits.push('体力 < '+saStop+' 自动停打怪');
+      let txt=bits.length?('体力阈值自动启停: '+bits.join(' · '))
+                         :'体力阈值自动启停: 已开启(两个阈值都是 0, 暂不动作)';
+      // 只有**真的读到体力**才补这句(没连上时 cur=0, 说"体力不足"会误导)
+      const haveStam=(h.stamina!=null && !h.error && h.connected!==false);
+      if(saStart>0 && haveStam && !(au&&au.running) && !starting){
+        txt+=(cur>=saStart)
+          ?(' · 当前体力 '+cur+' 已达标, 下次巡检会自动开启')
+          :(' · 当前体力 '+cur+' 不足 '+saStart+', 恢复后会自动开启');
+      }
+      // 用户手动点过「停止打怪」⇒ 自动逻辑不会把它抢回来, 得说清楚
+      if(au && au.manual_stop){
+        txt='· 已手动停止, 自动开启已暂停(点「开始打怪」恢复自动循环) · '+txt;
+      }
+      saHint.textContent=txt;
+    }
+  }
   // 按钮状态: 开了就变「已开启」并禁用, 没开时「停止」置灰
   const bStart=$('btnAutoStart'), bStop=$('btnAutoStop');
   // ⚠️ 2026-11-22 交互修复: 把**启动中**也算进"占用态"。
@@ -1464,6 +1517,28 @@ function renderShield(st){
       ah.style.display='none';
     }
   }
+  // ★ 保护罩「快到期自动续时」(2026-11-25): 把"此刻会不会续"说清楚。
+  const ar=$('shieldAutoRefreshHint');
+  if(ar){
+    const cfg=sh.auto_refresh||{};
+    if(!cfg.enabled){
+      ar.textContent='快到期自动续时: 未开启';
+    }else{
+      const mins=cfg.before_minutes||0;
+      const slotTxt=(cfg.slot?('槽位 '+cfg.slot):'跟随开罩槽位');
+      let txt='快到期自动续时: 已开启 · 剩余 < '+mins+' 分钟就自动用道具续上('+slotTxt+')';
+      if(!mins){
+        txt='快到期自动续时: 已开启但阈值是 0(等于不触发), 请填一个分钟数';
+      }else if(cfg.left_seconds!=null && end){
+        const leftS=cfg.left_seconds;
+        const leftH=leftS/3600;
+        txt+=' · 当前还剩 '+(leftH>=1?leftH.toFixed(1)+' 小时':Math.round(leftS/60)+' 分钟');
+        if(leftS<mins*60) txt+=' · <b>已到阈值, 下次巡检会自动续上</b>';
+      }
+      if(cfg.last_note) txt+=' · '+esc(cfg.last_note);
+      ar.innerHTML=txt;
+    }
+  }
 }
 
 /* 港口(码头航海贸易) */
@@ -1830,7 +1905,11 @@ function renderMall(st){
   box.querySelectorAll('.mallBuyOne').forEach(btn=>{
     btn.onclick=async()=>{
       const mid=btn.dataset.mid, tid=btn.dataset.tid;
-      await buyMallOne(mid, tid, btn.dataset.name, btn.dataset.price);
+      // ⚠️ 2026-11-25: 手动购买要按**这一行填的数量**买, 不能写死 1。
+      //   数量输入框是 .mallNum[data-mid][data-tid]; 读它的当前值传给后端。
+      const numEl=box.querySelector('.mallNum[data-mid="'+mid+'"][data-tid="'+tid+'"]');
+      let num=parseInt(numEl&&numEl.value,10); if(!(num>0)) num=1;
+      await buyMallOne(mid, tid, btn.dataset.name, btn.dataset.price, num);
     };
   });
 
@@ -1931,15 +2010,16 @@ async function saveMallAutoItems(){
   }
 }
 
-async function buyMallOne(mallId, targetId, name, price){
-  const r=await api('/api/action',{action:'mall',op:'buy-mall',mallId:mallId,targetId:targetId,num:1,forceBuy:0});
+async function buyMallOne(mallId, targetId, name, price, num){
+  num=parseInt(num,10); if(!(num>0)) num=1;
+  const r=await api('/api/action',{action:'mall',op:'buy-mall',mallId:mallId,targetId:targetId,num:num,forceBuy:0});
   if(r.ok===false){
     const why=r.errorText||r.errorCode||r.error||'未知错误';
     setRes('resMall','购买失败: '+esc(why),'err'); toast('购买 '+esc(name||targetId)+' 失败: '+why,'err');
   }else{
     const cost=r.currObj?('花费 '+r.currObj.costNum):'';
     const got=r.goodsObj?('获得 '+r.goodsObj.itemId+' ×'+(r.goodsObj.addNum||r.goodsObj.num||r.goodsObj.count||'')):'';
-    setRes('resMall','已购买 '+esc(name||targetId)+' · '+cost+' · '+got,'ok'); toast('购买 '+esc(name||targetId)+' 成功','ok');
+    setRes('resMall','已购买 '+esc(name||targetId)+' ×'+num+' · '+cost+' · '+got,'ok'); toast('购买 '+esc(name||targetId)+' ×'+num+' 成功','ok');
   }
   await refresh(true);
 }
@@ -2071,11 +2151,25 @@ function renderAlliance(st){
       html.push('<div class="aloverflow"><table class="sqtable"><thead><tr><th>档位</th><th>消耗</th><th>联盟贡献</th><th>科技进度</th><th>状态</th></tr></thead><tbody>');
       tiers.forEach(t=>{
         const av=t.available;
-        const stt = (av===1||av===true) ? '<span class="tag good">可捐</span>'
+        const stt = t.lackRes ? '<span class="tag warn">资源不足</span>'
+                 : (av===1||av===true) ? '<span class="tag good">可捐</span>'
                  : (av===0 ? '<span class="tag">不可捐</span>' : '<span class="tag">默认</span>');
         html.push('<tr><td>'+esc(t.name)+'</td><td>'+esc(String(t.resName||('资源#'+t.res)))
           +' ×'+esc(String(t.num))+'</td><td>'+esc(String(t.contribute))+'</td><td>'+esc(String(t.progress))
           +'</td><td>'+stt+'</td></tr>');
+      });
+      html.push('</tbody></table></div>');
+    }
+    /* --- 可捐目标(所有没攒满的科技, 不只是在研那一个) --- */
+    const tgts=al.donateTargetsList||[];
+    if(tgts.length){
+      html.push('<div class="mini" style="margin-top:6px">可捐科技 <b>'+esc(String(al.donateTargets||tgts.length))
+        +'</b> 个(没攒满的都能捐, 在研的排最前)</div>');
+      html.push('<div class="aloverflow"><table class="sqtable"><thead><tr><th>科技</th><th>等级</th><th>进度</th><th>状态</th></tr></thead><tbody>');
+      tgts.forEach(t=>{
+        html.push('<tr><td>'+esc(String(t.scienceId))+'</td><td>'+esc(String(t.level))
+          +'/'+esc(String(t.star))+'</td><td>'+esc(String(t.percent))+'%</td>'
+          +'<td>'+(t.researching?'<span class="tag good">在研</span>':'<span class="tag">可捐</span>')+'</td></tr>');
       });
       html.push('</tbody></table></div>');
     }
@@ -2170,7 +2264,9 @@ function renderAlliance(st){
   const dbtn=$('btnAllianceDonate');
   if(dbtn){
     dbtn.disabled = !al.donateReady;
-    dbtn.title = al.donateReady ? '给在研科技随机捐一档(消耗资源)' : (al.donateReason||'当前不能捐');
+    dbtn.title = al.donateReady
+      ? '给没攒满的联盟科技捐一档(消耗资源, 共 '+esc(String(al.donateTargets||0))+' 个可选)'
+      : (al.donateReason||'当前不能捐');
     dbtn.textContent = al.autoTier==='random' ? '随机捐献' : ('捐献·'+(al.autoTier||'low'));
   }
   const ahint=$('allianceAutoHint');
@@ -2180,15 +2276,24 @@ function renderAlliance(st){
     if(a.at){
       const when=new Date(a.at*1000).toLocaleTimeString();
       const done=(a.acted||[]).length;
+      const sids=[];
+      (a.acted||[]).forEach(x=>{ if(sids.indexOf(x.scienceId)<0) sids.push(x.scienceId); });
       ahint.innerHTML='自动捐献: '+(al.autoEnabled?'<b>开</b>':'关')
         +' · 档位 '+(tierName||'随机')+' · 单轮上限 '+(al.autoMax||20)+' 次'
-        +'<br>上次 '+(when)+' · '+(done?('捐了 '+done+' 次'):'没有捐成')
+        +'<br>上次 '+(when)+' · '+(done?('捐了 '+done+' 次, 覆盖 '+(sids.length)+' 个科技('+esc(sids.join('、'))+')'):'没有捐成')
         +(a.stop?(' · '+esc(a.stop)):'')
+        +(a.cooldown?' <span class="tag warn">冷却中</span>':'')
         +(a.capReached?' <span class="tag good">已达上限</span>':'');
+      // 被服务端拒的科技: 让人看得见"哪个捐不了、为什么"
+      const bad=(a.results||[]).filter(x=>!x.ok).slice(0,4);
+      if(bad.length){
+        ahint.innerHTML+='<br>被拒: '+bad.map(x=>esc(String(x.scienceId))+'('
+          +esc(String(x.reason||x.errorCode||''))+')').join('、');
+      }
     }else{
       ahint.textContent='自动捐献: '+(al.autoEnabled?'开':'关')+' · 档位 '+(tierName||'随机')
         +' · 单轮上限 '+(al.autoMax||20)+' 次'
-        +' · 进度满就停, 不会花金币重置科技';
+        +' · 轮流给所有没攒满的科技捐, 撞冷却就停, 不会花金币重置科技';
     }
   }
   const sbtn=$('btnAllianceSignIn');
@@ -2869,13 +2974,15 @@ $('btnAllianceDonate').onclick=async()=>{
   await busy($('btnAllianceDonate'),'捐献中…',async()=>{
     const st=(S&&S.state)||{};
     const al=st.alliance||{};
-    const sid=(al.summary||{}).researching||((al.researching||{}).scienceId)||'';
-    if(!sid){ setRes('resAlliance','当前没有正在研究的联盟科技','warn'); toast('没有在研科技','warn'); return; }
+    // ⚠ 不再只认"在研"那一个科技 —— 在研的攒满了就换别的没攒满的
+    const tl=al.donateTargetsList||[];
+    const sid=(tl[0]&&tl[0].scienceId)||((al.summary||{}).researching)||'';
+    if(!sid){ setRes('resAlliance','当前没有可捐献的联盟科技(都已攒满进度)','warn'); toast('没有可捐的科技','warn'); return; }
     const tier=(al.autoTier||'random');
     const r=await api('/api/action',{action:'alliance',op:'donate',scienceId:sid,tier:tier});
     if(r.ok!==false){
       const rs=(r.result||{});
-      setRes('resAlliance','捐献成功('+(rs.tierName||rs.tier||tier)+')','ok');
+      setRes('resAlliance','捐献成功('+(rs.tierName||rs.tier||tier)+', 科技 '+sid+')','ok');
       toast('捐献成功','ok');
     }else{
       const txt=r.errorText||r.error||'捐献失败';
@@ -2908,11 +3015,15 @@ $('btnAllianceDonateAuto').onclick=async()=>{
     const rs=(r.result||{});
     const acted=rs.acted||[];
     if(r.ok!==false && acted.length){
-      const names=acted.map(a=>a.tierName||a.tier).join('、');
-      setRes('resAlliance','自动捐献: 捐了 '+acted.length+' 次('+names+')'+(rs.stop?(' · '+rs.stop):''),'ok');
+      const sids=[];
+      acted.forEach(a=>{ if(sids.indexOf(a.scienceId)<0) sids.push(a.scienceId); });
+      setRes('resAlliance','自动捐献: 捐了 '+acted.length+' 次, 覆盖 '+sids.length+' 个科技('
+        +sids.join('、')+')'+(rs.stop?(' · '+rs.stop):''),'ok');
       toast('捐了 '+acted.length+' 次','ok');
     }else{
-      const txt=r.errorText||r.error||rs.stop||'没有捐成';
+      const bad=(rs.results||[]).filter(x=>!x.ok).slice(0,3)
+        .map(x=>x.scienceId+'('+(x.reason||x.errorCode||'')+')').join('、');
+      const txt=(r.errorText||r.error||rs.stop||'没有捐成')+(bad?(' · 被拒: '+bad):'');
       setRes('resAlliance','自动捐献: '+txt,'warn');
       toast('自动捐献: '+txt,'warn');
     }
@@ -3622,6 +3733,9 @@ $('banner').addEventListener('click',(e)=>{
 (async function init(){
   // 平台模式: 先确认登录状态(没登录后端会直接给登录页, 这里只是拿用户名)
   await loadMe();
+  // 炫酷视图入口: 带上 token 再跳(安卓宿主 App 用 ?t= 免登录, 不带就 403 白屏)
+  const neo=$('btnNeoSite');
+  if(neo) neo.href = TOKEN ? ('/neo?t='+encodeURIComponent(TOKEN)) : '/neo';
   // 恢复上次所在的 Tab(默认看板)
   try{ switchTab(localStorage.getItem(TAB_KEY)||'dash'); }catch(e){ switchTab('dash'); }
   const st=await refresh(true);

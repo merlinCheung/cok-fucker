@@ -1,0 +1,26 @@
+#!/usr/bin/expect -f
+set timeout 360
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 等 240 秒让商城 tick 到期 ==='; sleep 240\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 近5分钟 商城购买日志 ==='; journalctl -u cok-console --no-pager --since -5min | grep -E 'mall_auto|已购买|已达购买|未到购买时段|购买.*失败' | tail -30 || echo '(无)'\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 351 今天 132/134 账本(应出现新的 done/satisfied) ==='; python3 /tmp/diag_all_ledger.py 2>&1 | grep -E 'acct=351542128002216' | grep -E '132_|134_' | grep '2026-11-25' | head -40\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

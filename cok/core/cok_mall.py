@@ -290,6 +290,16 @@ def list_mall(client, mall_id):
         bt = g.get("buyTimes")
         if mid == "124" and bt is None:
             bt = 1
+        # ⚠️⚠️ **2026-11-25 服务器实测根因**: 服务端下发的"已买次数"字段名是
+        #    **`buyCount`**, 不是 `alreadyBuyTimes`。粉尘商店(124)只给 buyCount
+        #    (实测买满的号 buyCount=5000=buyTimes, 没买的号 buyCount=0), 根本不给
+        #    alreadyBuyTimes。我们之前全链路只读 alreadyBuyTimes ⇒ 124 永远算
+        #    已买=0 ⇒ 上限预检查形同虚设 ⇒ 每轮都去买、每轮被 350173 弹回刷屏。
+        #    ⇒ 统一: alreadyBuyTimes 缺失时回退到 buyCount。其它商城两者都在/
+        #    只有 alreadyBuyTimes 时行为不变。
+        already = g.get("alreadyBuyTimes")
+        if already is None:
+            already = g.get("buyCount")
         goods.append({
             "targetId": str(g.get("targetId") or ""),
             "itemId": iid,
@@ -299,7 +309,7 @@ def list_mall(client, mall_id):
             "currName": currs[0] if currs else "",
             "currName2": currs[1] if len(currs) > 1 else "",
             "buyTimes": bt,
-            "alreadyBuyTimes": g.get("alreadyBuyTimes"),
+            "alreadyBuyTimes": already,
             "groupName": cat_map.get(group_s) or "",
             "name": names.get(iid) or ("道具 " + iid),
             # ↓ 排序用的临时字段, 出循环就删(不给前端)

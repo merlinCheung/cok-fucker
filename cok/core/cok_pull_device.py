@@ -154,7 +154,16 @@ def _pf_candidates(pkg):
 
 
 def _pf_of(pkg):
-    return "cn_" + _channel_of(pkg)
+    """该包实际使用的 pf 值。
+
+    大多数渠道是 "cn_<渠道段>"(nearme -> cn_nearme, ewanqf -> cn_ewanqf),
+    但**官方 cn1 包是个例外**: 它自己的 LoginCommand 里 pf 就是 "cn1"
+    (真机 trace: `pf: cn1`), 不是 "cn_cn1"。
+    """
+    chan = _channel_of(pkg)
+    if chan == "cn1":
+        return "cn1"
+    return "cn_" + chan
 
 
 def read_prefs(pkg, name, serial=None):
@@ -216,6 +225,9 @@ def extract_one(pkg, serial=None):
     #   2. cocos 的 original_account_uuid 里的 cok 前缀(不行)
     #   3. open.xml 的 roleid + 包名渠道段 拼成 pfId
     # 注意: pfId 是 "渠道段:token", 没有冒号的纯 token 不是 pfId
+    # ⚠️ 官方 cn1 包是例外: 它**不发 pfId**(真机 LoginCommand 里 pfId 为空,
+    #    身份靠 uuid + gameUid + deviceId), 所以别给它拼 "cn1:" ——
+    #    拼上去服务端反而回 E002(2026-11-27 实测)。
     platform_uid = (cocos.get("platformUid") or "").strip()
     pf_id, platform_token = "", ""
     if ":" in platform_uid:
@@ -257,7 +269,9 @@ def extract_one(pkg, serial=None):
             acc["roleName"] = role["roleName"]
         # 如果 pfId 没有冒号(平台没给 platformUid), 至少让 pfId 不为空字符串
         # 而是 "渠道段:token" 或 "渠道段:"
-        if not pf_id:
+        # ⚠️ 官方 cn1 包例外: 它的 pfId 就是**空**(真机 LoginCommand 里 pfId 空白),
+        #    拼 "cn1:" 会被服务端拒(E002)。留空才能登上去。
+        if not pf_id and chan != "cn1":
             acc["pfId"] = "%s:" % chan
         out.append(("current", acc))
 
@@ -290,7 +304,7 @@ def extract_one(pkg, serial=None):
             prev["pfId"] = "%s:%s" % (chan, role["roleid"])
             if role.get("roleName"):
                 prev["roleName"] = role["roleName"]
-        if not prev.get("pfId"):
+        if not prev.get("pfId") and chan != "cn1":
             prev["pfId"] = "%s:" % chan
         out.append(("previous", prev))
 

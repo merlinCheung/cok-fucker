@@ -387,8 +387,15 @@ class Daemon(object):
 
     def ctx(self):
         now = self.server_now or int(time.time() * 1000)
-        # 国服按北京时间(UTC+8)判定"今天"
-        lt = time.localtime(now / 1000 + 8 * 3600)
+        # 国服按北京时间(UTC+8)判定"今天"。
+        # ⚠️⚠️ **必须用 gmtime 不是 localtime**(2026-11-25 线上根因):
+        #   `localtime(epoch+8h)` 会在 epoch 上**再叠加一次服务器本地时区偏移** ——
+        #   服务器时区若本来就是 CST(+0800, 本次线上就是 Asia/Shanghai), 等于 +16h,
+        #   引擎时钟整整快 8 小时 ⇒ 真实下午被算成次日凌晨 ⇒ 商城 08:00 购买闸门
+        #   把整段下午到午夜全判成"未到购买时段", 自动购买瘫痪; daily/weekly 账本
+        #   周期键也跟着错 8 小时。`gmtime` 不受服务器时区影响, epoch+8h 恒等于
+        #   北京时间, 在 UTC / CST 服务器上都正确。
+        lt = time.gmtime(now / 1000 + 8 * 3600)
         return {"today": lt.tm_mday, "month": lt.tm_mon, "now": now,
                 "date": time.strftime("%Y-%m-%d", lt)}
 

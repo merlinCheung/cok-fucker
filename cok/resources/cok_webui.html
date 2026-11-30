@@ -115,6 +115,9 @@
       <button id="btnRefresh" class="primary">立即刷新</button>
       <button id="btnReconnect">重连</button>
       <button id="btnDisconnect" title="主动断开与游戏服的连接, 把账号让给手机 App">断开</button>
+      <!-- 炫酷视图入口: 跳到赛博朋克未来风看板(/neo)。老页逻辑完全不变,
+           只是多一个切换入口; token 由 JS 在运行时补到 href 上(见 cok_webui.js)。 -->
+      <a id="btnNeoSite" class="neoEntry" href="/neo" title="切换到赛博朋克未来风看板">⚡ 炫酷视图</a>
       <!-- 侧栏底部(.sbUser)的管理员按钮在手机端是被藏起来的(嵌入 App 的
            控制台页没有侧栏用户区), 这里在顶栏再放一份, 用 CSS 决定谁显示:
            桌面由 .onlyMobile 规则藏掉, 手机由 mobile-console.css 显示。 -->
@@ -375,6 +378,18 @@
                 title="从服务端拉一次背包(`login.init`), 拿到体力药水的**道具实例 id**。&#10;拉一次要 40~50 秒; 实例 id 会缓存下来, 之后自动打怪就能自己喝药水。&#10;背包里没有药水时, 先在游戏里领/攒一瓶。">同步体力药水</button>
               <span class="mini" id="staminaItemHint">-</span>
             </div>
+            <div class="row">
+              <label style="min-width:auto"><input type="checkbox" id="chkHuntStaminaAuto"
+                title="定时检测体力: 体力达到「自动开」线就自动开始打怪, 掉到「自动停」线就自动停。&#10;两个阈值都能单独填(0=那一侧不启用)。&#10;停止阈值必须小于开启阈值, 否则会「开了就停」反复重启。"> 体力阈值自动启停</label>
+              <label style="min-width:auto">体力 ≥</label>
+              <input id="inpHuntStaminaStart" type="number" min="0" max="1000" value="100"
+                style="width:66px;flex:0 0 66px" title="体力达到这个值就自动开启打怪(0=不自动开)">
+              <label style="min-width:auto">自动开 · 体力 &lt;</label>
+              <input id="inpHuntStaminaStop" type="number" min="0" max="1000" value="50"
+                style="width:66px;flex:0 0 66px" title="体力掉到低于这个值就自动停止打怪(0=不自动停)">
+              <label style="min-width:auto">自动停</label>
+            </div>
+            <div class="mini" id="staminaAutoHint">-</div>
             <div id="squadProgress"></div>
             <div class="mini" id="autoHint">未开启</div>
           </div>
@@ -418,6 +433,21 @@
         <button class="primary" id="btnShield">开启保护罩</button>
         <label style="margin-left:auto"><input type="checkbox" id="chkAutoShield"> 被攻击自动开罩</label>
       </div>
+      <div class="row">
+        <label style="min-width:auto"><input type="checkbox" id="chkShieldAutoRefresh"
+          title="定时检查保护罩剩余时间, 低于阈值就**自动用背包里的保护罩道具续上**。&#10;阈值单位是分钟; 0 = 不启用。&#10;用哪个道具 = 网页「开启保护罩」按钮用的那个槽位里的道具(先手动开一次罩就配好了)。&#10;⚠️ 阈值要小于道具时长, 否则会「续完还是低于阈值」反复续, 白烧道具。"> 快到期自动续时</label>
+        <label style="min-width:auto">剩余 &lt;</label>
+        <input id="inpShieldAutoRefreshBefore" type="number" min="0" max="1440" value="30"
+          style="width:74px;flex:0 0 74px">
+        <label style="min-width:auto">分钟就续</label>
+        <select id="selShieldAutoRefreshSlot" style="flex:0 0 auto;width:auto;min-width:120px">
+          <option value="0">跟随开罩槽位</option>
+          <option value="1">槽位 1</option>
+          <option value="2">槽位 2</option>
+          <option value="3">槽位 3</option>
+        </select>
+      </div>
+      <div class="mini" id="shieldAutoRefreshHint">-</div>
       <div class="hint" id="shieldHint">当前状态: -</div>
       <div class="hint" id="shieldAutoHint" style="display:none"></div>
       <div class="res" id="resShield">尚未操作</div>

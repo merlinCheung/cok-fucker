@@ -1,0 +1,29 @@
+#!/usr/bin/expect -f
+set timeout 120
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set deploy_dir "/root/cok-deploy"
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    /Users/a1234/workspace/me/cok/probe_mall_why.py $user@$host:$deploy_dir/probe_mall_why.py
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "cd $deploy_dir && COK_DATA_ROOT=$deploy_dir/cok/data COK_RESOURCES_DIR=$deploy_dir/cok/resources python3 probe_mall_why.py 351542128002216 132 134 2>&1 | grep -vE 'protocol|握手|登录|会话|已连接' | tail -60\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

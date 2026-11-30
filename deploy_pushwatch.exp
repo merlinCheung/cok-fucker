@@ -1,0 +1,55 @@
+#!/usr/bin/expect -f
+# 外科式部署 cok_engine.py(修 push-watch 失败即无退避重连 → churn)。
+# 部署后等 90 秒, 对比 churn 是否下降、福利/港口是否开始执行。
+set timeout 200
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set local_dir "/Users/a1234/workspace/me/cok"
+set deploy_dir "/root/cok-deploy"
+set ts [exec date +%Y%m%d_%H%M%S]
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    $local_dir/cok/core/cok_engine.py $user@$host:/tmp/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== DIFF(应只有 push-watch 失败处理这一段) ====='\r"
+expect -re "root@.*(#|\\$) "
+send "diff -u $deploy_dir/cok/core/cok_engine.py /tmp/cok_engine.py | head -70 || true\r"
+expect -re "root@.*(#|\\$) "
+
+send "mkdir -p $deploy_dir/_bak_pushwatch_$ts && cp $deploy_dir/cok/core/cok_engine.py $deploy_dir/_bak_pushwatch_$ts/ && echo '已备份 _bak_pushwatch_$ts'\r"
+expect -re "root@.*(#|\\$) "
+
+send "cp /tmp/cok_engine.py $deploy_dir/cok/core/cok_engine.py && cd $deploy_dir && python3 -c \"import ast; ast.parse(open('cok/core/cok_engine.py').read()); print('语法 OK')\"\r"
+expect -re "root@.*(#|\\$) "
+
+send "systemctl restart cok-console && sleep 6 && systemctl is-active cok-console\r"
+expect -re "root@.*(#|\\$) "
+send "curl -s -o /dev/null -w 'HTTP=%{http_code}\\n' http://127.0.0.1:8770/\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== 等 180 秒看新行为(覆盖一个轮询跳) ====='; sleep 180\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '--- 近3分钟 churn/成功轮询/福利/港口 计数 ---'\r"
+expect -re "root@.*(#|\\$) "
+send "J='journalctl -u cok-console --no-pager --since -3min'; printf 'connected重连: %s\\n' \"\$(\$J | grep -c connected)\"; printf '连接被服务端关闭: %s\\n' \"\$(\$J | grep -c 连接被服务端关闭)\"; printf '退避: %s\\n' \"\$(\$J | grep -c 退避)\"; printf '福利事件: %s\\n' \"\$(\$J | grep -c welfare)\"; printf '港口事件: %s\\n' \"\$(\$J | grep -c dock)\"; printf '成功state: %s\\n' \"\$(\$J | grep -c state)\"; printf '签到: %s\\n' \"\$(\$J | grep -c sign)\"\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof
+puts "\n===PUSHWATCH_DEPLOY_DONE==="

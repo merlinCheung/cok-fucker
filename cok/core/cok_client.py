@@ -1236,7 +1236,7 @@ class CokClient(object):
             data = chunk
         return b"".join(out)
 
-    def _skip_adler32(self):
+    def _skip_adler32(self, prefix=b""):
         """吃掉 zlib 流尾部的 4 字节 adler32(raw deflate 不消费它)。
 
         ⚠️ zlib 流的格式保证: `CMF FLG + deflate 数据 + adler32(4)`。
@@ -1245,7 +1245,16 @@ class CokClient(object):
         不吃掉它, 下一帧的帧头就变成 adler32 的前 3 字节 ⇒ 永久错位。
 
         读不到(服务端没发/连接已关)时**原样退回**, 绝不能吃掉下一帧的头。
+
+        `prefix` = 已经在缓冲里、但**还没喂给解压器**的那段字节 ——
+        adler32 可能就在它里面(服务端一次发来一大坨时就会这样),
+        这时要从 prefix 里取, 不能再去 socket 拿
+        (否则会把**下一帧的帧头**当成 adler32 吃掉 ⇒ 永久错位)。
         """
+        need = 4 - len(prefix)
+        if need <= 0:
+            self.rbuf = prefix[4:] + self.rbuf
+            return
         if self.sock is None:
             return
         old = None
@@ -1256,7 +1265,7 @@ class CokClient(object):
             old = None
         chunk = b""
         try:
-            chunk = self.sock.recv(4)
+            chunk = self.sock.recv(need)
         except Exception:  # noqa: BLE001
             chunk = b""
         finally:
@@ -1265,12 +1274,20 @@ class CokClient(object):
                     self.sock.settimeout(old)
             except Exception:  # noqa: BLE001
                 pass
-        if len(chunk) < 4:
+        buf = prefix + chunk
+        if len(buf) < 4:
             # 没凑满 4 字节 ⇒ 不是 adler32(或者还没到) ⇒ 退回去, 宁可不跳也不吃错
-            self.rbuf = chunk + self.rbuf
+            self.rbuf = buf + self.rbuf
+        else:
+            self.rbuf = buf[4:] + self.rbuf
 
-    def _read_zlib_payload(self, length=None):
+    def _read_zlib_payload(self, length=None, restore_on_fail=False):
         """读一条压缩帧的载荷并解压。返回 (SFS 值, 是否成功)。
+
+        `restore_on_fail=True` 是**探测性解码**模式: 解不动时把读走的所有字节
+        (缓冲里的 + 从 socket 补读的) 原样退回 `rbuf`, 供调用方继续找。
+        正常路径(length 已知)不要开 —— 那条路径的契约是"边界已锁死,
+        失败也照样消费掉 length 字节, 下一帧从正确位置开始"。
 
         ⚠️⚠️ **帧边界必须在解压之前就锁死**(2026-11-21 线上根因修复)。
 
@@ -1294,20 +1311,37 @@ class CokClient(object):
         # 1) 按帧头长度读满载荷(锁死帧边界)
         if length is not None and length >= 2:
             data = self._recv_exact(length)
+            # ⚠️⚠️⚠️ **绝不能把 rbuf 清空**(2026-11-27 cn1 官方渠道根因):
+            #   `_recv_exact(length)` 只取走 length 字节, **socket 里已经读到的
+            #   后续字节还留在 rbuf 里**(一次 recv 就能带回几十 KB)。
+            #   旧代码这里 `self.rbuf = b""` 把它们**全丢了** ⇒ 大响应
+            #   (服务端一次发几百 KB)时, 第一帧读完后后面几十 KB 直接蒸发
+            #   ⇒ 从此每帧都从错误位置读 ⇒ 永久错位 ⇒ 表现就是
+            #   "命令无响应"(cn1 微博渠道的背包就是这么拉不到的, 实测:
+            #   0xa0 小帧(762B)读完后 rbuf 里还剩 64535 字节被清零)。
+            #   ⇒ 这些字节必须**接着喂给解压流**(它可能就是同一条压缩消息
+            #     的后半段), 或在消息结束后原样退回 rbuf。
+            pending = self.rbuf
             self.rbuf = b""
         else:
             data = self.rbuf
             self.rbuf = b""
+            pending = b""
         if len(data) < 2:
+            if restore_on_fail:
+                self.rbuf = data + pending + self.rbuf
             return None, False
         # 载荷头两字节必须是合法的 zlib 头(CMF=0x78 且 (CMF<<8|FLG)%31==0),
         # 否则这帧不是压缩帧 —— 但**边界已经锁死**(上面按 length 读满了),
         # 所以直接放弃这帧即可, 不需要滑窗重扫。
         if not (data[0] == 0x78 and ((data[0] << 8) | data[1]) % 31 == 0):
+            if restore_on_fail:
+                self.rbuf = data + pending + self.rbuf
             return None, False
         # 2) raw deflate(wbits=-15) 流式解到 eof
         d = zlib.decompressobj(-15)
         out = []
+        consumed = data               # 已从缓冲取走、还没喂进解压器的字节序前缀
         # ⚠️⚠️ **zlib 头只能跳一次**(2026-11-21 线上根因修复)。
         # 旧代码在"无 length"分支里已经 `data = data[2:]` 跳过一次, 后面
         # `payload = data[2:]` **又跳了一次** ⇒ 每次走心跳分支(zlib 头跨帧)
@@ -1322,12 +1356,25 @@ class CokClient(object):
                 # 解不动 ⇒ 这帧不是我们要的流。但**边界仍然清楚**
                 # (上面已经按 length 读满了) ⇒ 直接放弃这帧即可,
                 # 下一帧从正确位置开始, 不需要滑窗重扫。
+                if restore_on_fail:
+                    self.rbuf = consumed + self.rbuf
                 return None, False
             if d.eof:
                 break
+            # ⚠️ **先把缓冲里剩下的字节喂完, 再去 socket 拿**
+            #   (顺序不能反: 缓冲里的字节在流上更靠前)。
+            if pending:
+                payload = pending
+                consumed += pending
+                pending = b""
+                continue
             chunk = self.sock.recv(65536)
             if not chunk:
+                if restore_on_fail:
+                    self.rbuf = consumed + self.rbuf
+                    return None, False
                 raise CokError("连接被服务端关闭（zlib 流未结束）")
+            consumed += chunk
             payload = chunk
         if d.unused_data:
             # 顺序是 [adler32(4)][下一帧 ...]; raw deflate 不消费 adler32 尾巴,
@@ -1335,9 +1382,9 @@ class CokClient(object):
             # 就是 adler32 的前 3 字节 ⇒ 帧错位 ⇒ unknown type 0x40 at 0。
             # ⚠️ unused_data 可能不足 4 字节(服务端提前关闭连接), 此时只退回剩余
             if len(d.unused_data) >= 4:
-                self.rbuf = d.unused_data[4:] + self.rbuf
+                self.rbuf = d.unused_data[4:] + pending + self.rbuf
             else:
-                self.rbuf = d.unused_data + self.rbuf
+                self.rbuf = d.unused_data + pending + self.rbuf
         else:
             # ⚠️⚠️ **adler32 可能还在 socket 里**(2026-11-21 线上根因修复)。
             #    帧头声明的长度有时**只覆盖 zlib 头 + deflate 数据**, 不含
@@ -1347,14 +1394,28 @@ class CokClient(object):
             #    永久错位 ⇒ 滑窗 1 字节重对齐把整条载荷丢掉
             #    (线上 rbuf=111416 / 77156 连环 unknown type 0x.. at 0)。
             #    ⇒ zlib 流的格式保证 adler32 一定紧跟在 deflate 后面, 这里补吃。
-            self._skip_adler32()
+            #    ⚠️ adler32 可能就在 pending 里(缓冲里已读到的字节),
+            #    这时要从 pending 取, 不能去 socket 拿。
+            self._skip_adler32(prefix=pending)
         try:
             return read_value(Reader(b"".join(out))), True
         except (ValueError, IndexError):
             return None, False
 
-    def _recv_frame(self):
+    def _recv_frame(self, deadline=None):
+        # ⚠️⚠️ **全局 deadline(2026-11-24 线上根因)**: 这个循环原来**没有总时限**,
+        #    只有每次 `recv` 的 socket 超时(默认 30s)。于是只要对端**持续**有字节
+        #    (心跳帧 0xa8 每隔几秒一条)就会不停 `continue`, 永远不返回 ——
+        #    而真正那条业务/登录响应因为"同账号只允许一个连接"被顶替后**再也不来**。
+        #    结果: 后台轮询线程卡在这里 25 分钟不动, 一直攥着 account_lock(web-poll),
+        #    这个号的背包/切号/体力全被"账号被占用"挡死(服务器实测: lock mtime 停在
+        #    启动时刻, 线程栈卡在 do_poll)。
+        #    ⇒ 传入 deadline 后: 到点就抛 socket.timeout, 调用方(call/握手/登录)
+        #    据此失败并**释放账号锁**, 下一轮自然重连。deadline=None 时行为同改造前。
         while True:
+            if deadline is not None and time.time() > deadline:
+                raise socket.timeout(
+                    "接收帧超时(只收到心跳/无本命令响应, 可能连接已被同账号顶替)")
             head = self._recv_exact(3)
             flags = head[0]
             length = (head[1] << 8) | head[2]
@@ -1396,6 +1457,26 @@ class CokClient(object):
                         continue
                     chunk = self._recv_exact(length)
                     n = len(chunk)
+                    # ⚠️⚠️ **心跳帧载荷末尾可能带着"下一条消息"的前缀**
+                    #   (2026-11-27 cn1 官方渠道 login.init 实测, 原始字节):
+                    #     a8 00 04 | dc 5d 78 9c | <318KB 裸 deflate 数据> | adler32(4)
+                    #   这条 318KB 的巨型响应**没有 3 字节帧头**, 它的 zlib 头
+                    #   就是心跳帧载荷末尾那 2 字节 `78 9c` —— 服务端的长度字段
+                    #   把下一条消息的开头**算进了心跳帧**里(长度失真)。
+                    #   ⇒ 旧代码只认"chunk[-1] == 0x78"(zlib 头只有 1 字节在载荷里),
+                    #     这 2 字节完整头的情况直接当心跳内容丢掉 ⇒ zlib 头被吞 ⇒
+                    #     后面 318KB 变成"无头的裸 deflate", 滑窗重扫必然失败 ⇒
+                    #     表现就是 "login.init 无响应"(背包拉不到)。
+                    #   修复: 载荷末尾是**完整合法 zlib 头**时, 把它退回缓冲,
+                    #     走"无帧头压缩流"解码(见 `_read_zlib_payload`)。
+                    if n >= 2 and self._is_zlib_head(chunk[-2:]):
+                        self.rbuf = chunk[-2:] + self.rbuf
+                        obj, ok = self._read_zlib_payload(restore_on_fail=True)
+                        if ok:
+                            return 0xa8, obj, obj
+                        # 误判(这 2 字节不是真的 zlib 头) ⇒ 当普通心跳内容丢掉
+                        self.rbuf = self.rbuf[2:]
+                        continue
                     if n >= 1 and chunk[-1] == 0x78:
                         # zlib 头第一字节在心跳帧载荷末尾，再读 1 字节
                         try:
@@ -1414,9 +1495,11 @@ class CokClient(object):
                         #   否则**原样退回缓冲**, 按正常帧头继续。
                         if ((0x78 << 8) | nxt[0]) % 31 == 0:
                             self.rbuf = chunk[-1:] + nxt + self.rbuf
-                            obj, ok = self._read_zlib_payload()
+                            obj, ok = self._read_zlib_payload(restore_on_fail=True)
                             if ok:
                                 return 0xa8, obj, obj
+                            # 解不动 ⇒ 这 2 字节不是 zlib 头, 当心跳内容丢掉
+                            self.rbuf = self.rbuf[2:]
                             continue
                         # ⚠️ 不是 zlib 头 ⇒ 这 1 个字节是**下一帧的 flags**,
                         #    必须原样退回, 否则下一帧的帧头就丢了。
@@ -1459,6 +1542,21 @@ class CokClient(object):
             #   几乎一定是错位。压缩帧(0x20 位=1)长度字段经常失真, 上限放宽。
             self.rbuf = head + self.rbuf
             while True:
+                if deadline is not None and time.time() > deadline:
+                    raise socket.timeout(
+                        "滑窗扫描超时(持续收到无法对齐的帧, 可能连接已被顶替)")
+                # ⚠️ **无帧头的压缩流**(2026-11-27 cn1 实测):
+                #   服务端下发大响应时, 这条消息**没有 3 字节帧头** ——
+                #   裸 deflate 数据直接跟在上一帧后面(只有 zlib 头 78 xx)。
+                #   这时缓冲开头就是合法 zlib 头 ⇒ 直接走流式解压,
+                #   别去猜帧边界(猜也猜不中: 压缩数据里到处都是"像帧头"的字节)。
+                if len(self.rbuf) >= 2 and self._is_zlib_head(self.rbuf[:2]):
+                    obj, ok = self._read_zlib_payload(restore_on_fail=True)
+                    if ok:
+                        return 0xa0, obj, obj
+                    # 解不动 ⇒ 滑窗跳过 1 字节继续找(退回来的字节还在 rbuf 里)
+                    self.rbuf = self.rbuf[1:]
+                    continue
                 if len(self.rbuf) >= 3:
                     h0 = self.rbuf[0]
                     ln = (self.rbuf[1] << 8) | self.rbuf[2]
@@ -1570,7 +1668,8 @@ class CokClient(object):
             "a": TypedInt(0, SFS_SHORT),
             "c": TypedInt(0, SFS_BYTE),
         })
-        flags, obj, f = self._recv_frame()
+        # 握手必须有总时限: 对端被同账号顶替后只回心跳不回握手帧时, 不能干等。
+        flags, obj, f = self._recv_frame(deadline=time.time() + self.timeout)
         tk = self._resp_params(obj).get("tk")
         if not tk:
             raise CokError("bin 握手失败: %s" % json.dumps(f, ensure_ascii=False, default=str)[:300])
@@ -1640,7 +1739,8 @@ class CokClient(object):
             "c": TypedInt(0, SFS_BYTE),
         }
         self._send_frame(env)
-        flags, obj, f = self._recv_frame()
+        # 登录同样要有总时限: 被顶替后登录响应再也不来, 只有心跳 —— 不能死等。
+        flags, obj, f = self._recv_frame(deadline=time.time() + self.timeout)
         lp = self._resp_params(obj)
 
         # 服务端拒绝登录时不会下发 id。先翻译常见错误，避免把根因误报成
@@ -1778,7 +1878,13 @@ class CokClient(object):
         last_push = None
         last_push_cmd = ""
         while True:
-            flags, obj, f = self._recv_frame()
+            # ⚠️ **把 deadline 传进去**(2026-11-24): 下面虽然有 `time.time() > deadline`
+            #    的检查, 但它只在 `_recv_frame()` **返回之后**才跑。被同账号顶替后
+            #    服务端只发心跳、不发本命令响应 ⇒ `_recv_frame` 在内部靠心跳一直
+            #    `continue`, 永不返回 ⇒ 这个超时检查根本执行不到 ⇒ 线程卡死、
+            #    account_lock 攥着不放(服务器实测卡 25 分钟)。传入 deadline 后,
+            #    到点 `_recv_frame` 自己抛 socket.timeout, 下面照常当"命令无响应"处理。
+            flags, obj, f = self._recv_frame(deadline=deadline)
             rcmd = self._resp_cmd(obj)
             decoded = None
             # ① 首选: 解密后的 params 里 `_cok_` 与本次请求一致 ⇒ 铁定是本命令的响应
@@ -1919,7 +2025,10 @@ class CokClient(object):
                     break
                 self.sock.settimeout(min(1.0, remaining) if wait else 0.05)
                 try:
-                    _, obj, _ = self._recv_frame()
+                    # ⚠️ 同样把总时限交给 _recv_frame: 否则对端持续发心跳时它会在
+                    #    内部一直 continue, 连 `remaining <= 0` 的检查都执行不到。
+                    _, obj, _ = self._recv_frame(
+                        deadline=time.time() + (min(1.0, remaining) if wait else 0.05))
                 except socket.timeout:
                     if not wait:
                         break

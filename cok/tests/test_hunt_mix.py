@@ -39,7 +39,7 @@ class MixFakeClient(object):
         self.last_soldiers = None   # 最近一次 world.march 的 soldiers
         self.last_march_key = None
 
-    def call(self, cmd, params=None, retries=1):
+    def call(self, cmd, params=None, retries=1, timeout=None):
         if cmd == "world.user.march":
             return {"__params__": {
                 "army": [dict(v) for v in self.army.values()],

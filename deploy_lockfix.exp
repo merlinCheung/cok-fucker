@@ -1,0 +1,68 @@
+#!/usr/bin/expect -f
+# 外科式部署: 只替换本次修复涉及的两个文件(cok_client.py / cok_engine.py)。
+# 流程: 上传到 /tmp → 先 diff 确认只差"我的改动" → 备份 → 覆盖 → 语法检查
+#       → 重启 → 验证卡死账号的锁已释放。不碰 data/, 不动其它文件。
+set timeout 120
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+set local_dir "/Users/a1234/workspace/me/cok"
+set deploy_dir "/root/cok-deploy"
+set ts [exec date +%Y%m%d_%H%M%S]
+
+# ---- 1. 上传两个文件到 /tmp(不直接覆盖) ----
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    $local_dir/cok/core/cok_client.py \
+    $local_dir/cok/core/cok_engine.py \
+    $user@$host:/tmp/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+# ---- 2. 先看差异(确认只差我的改动) ----
+send "echo '===== DIFF cok_client.py ====='\r"
+expect -re "root@.*(#|\\$) "
+send "diff -u $deploy_dir/cok/core/cok_client.py /tmp/cok_client.py | head -80 || true\r"
+expect -re "root@.*(#|\\$) "
+send "echo '===== DIFF cok_engine.py ====='\r"
+expect -re "root@.*(#|\\$) "
+send "diff -u $deploy_dir/cok/core/cok_engine.py /tmp/cok_engine.py | head -40 || true\r"
+expect -re "root@.*(#|\\$) "
+
+# ---- 3. 备份当前线上两个文件 ----
+send "mkdir -p $deploy_dir/_bak_lockfix_$ts && cp $deploy_dir/cok/core/cok_client.py $deploy_dir/cok/core/cok_engine.py $deploy_dir/_bak_lockfix_$ts/ && echo '已备份到 _bak_lockfix_$ts'\r"
+expect -re "root@.*(#|\\$) "
+
+# ---- 4. 覆盖 ----
+send "cp /tmp/cok_client.py $deploy_dir/cok/core/cok_client.py && cp /tmp/cok_engine.py $deploy_dir/cok/core/cok_engine.py && echo '已覆盖'\r"
+expect -re "root@.*(#|\\$) "
+
+# ---- 5. 语法检查 ----
+send "cd $deploy_dir && python3 -c \"import ast; ast.parse(open('cok/core/cok_client.py').read()); ast.parse(open('cok/core/cok_engine.py').read()); print('语法 OK')\"\r"
+expect -re "root@.*(#|\\$) "
+
+# ---- 6. 重启 + 验证 ----
+send "systemctl restart cok-console && sleep 6 && systemctl is-active cok-console\r"
+expect -re "root@.*(#|\\$) "
+send "curl -s -o /dev/null -w 'HTTP=%{http_code}\\n' http://127.0.0.1:8770/\r"
+expect -re "root@.*(#|\\$) "
+
+# ---- 7. 跑一次锁活体诊断, 确认之前卡死的那把锁已经不再常驻占用 ----
+send "sleep 20 && python3 /tmp/diag_account_lock.py $deploy_dir/cok/data | grep -nE '占用中|没有' || echo '诊断: 没有任何锁被占用'\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof
+puts "\n===LOCKFIX_DEPLOY_DONE==="

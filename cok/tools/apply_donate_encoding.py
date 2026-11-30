@@ -1,6 +1,18 @@
 #!/usr/bin/env python3
 """捐献 option 编码定死后, 把结论落盘。
 
+> ⚠⚠ **已过时, 别再跑这个脚本**(2026-11-30)
+> 这个脚本是 2026-10-31 的产物, 当时的结论是"option 是 0-based"。
+> **那结论是错的**, 而且这个脚本的 `OLD_BLOCK` 匹配的是更老的代码结构,
+> 现在跑会直接报 "DONATE_TIERS 块结构变了" 并退出(不会改坏东西, 但没意义)。
+>
+> 现在的正确结论(2026-11-30 真服正向验证, 见 ALLIANCE.md):
+>   * option **1-based**: 低=1 / 中=2 / 高=3
+>   * `scienceId` 和 `option` 都必须**显式发成 SFS INT(0x04)** ——
+>     裸 python int 会被编成 BYTE(0x02), 服务端回 `E000000`(参数无效)。
+>   * 定位/复现工具: `cok/tools/probes/probe_donate_types.py`
+>   * 端到端验证: `cok/tools/probes/probe_auto_donate.py`
+
 做三件事:
   1) 改 `cok_alliance.DONATE_TIERS` 的 option 候选为**单一确定值**
      (低档 base / 中档 base+1 / 高档 base+2)

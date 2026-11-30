@@ -1,0 +1,29 @@
+#!/usr/bin/expect -f
+set timeout 120
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set deploy_dir "/root/cok-deploy"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 近60分钟: 成功轮询(state)事件数 ==='; journalctl -u cok-console --since '-60 min' --no-pager | grep -cE 'kind..: ..state|\"watch\"' \r"
+expect -re "root@.*(#|\\$) "
+send "echo '=== 近60分钟: 各类自动任务事件 ==='; journalctl -u cok-console --since '-60 min' --no-pager | grep -oE 'welfare_[a-z]*|dock_[a-z]*|sky_[a-z]*|score_[a-z]*|mall_auto_buy|alliance_[a-z]*|assist_[a-z]*' | sort | uniq -c | sort -rn | head -20 \r"
+expect -re "root@.*(#|\\$) "
+send "echo '=== 近60分钟: connected / app_yield / 让出 / 占用 关键词计数 ==='; for k in 'connected' 'App 在线' '让出账号' '账号被其他工具占用' '后台轮询已关闭' '正在同步' '空闲'; do n=\$(journalctl -u cok-console --since '-60 min' --no-pager | grep -c \"\$k\"); echo \"  \$k = \$n\"; done \r"
+expect -re "root@.*(#|\\$) "
+send "echo '=== 各账号 settings 开关(全量) ==='; python3 /tmp/diag_all_ledger.py 2>&1 | sed -n '/各账号关键开关/,\$p' | head -20 \r"
+expect -re "root@.*(#|\\$) "
+send "echo '=== 近2分钟原始日志尾巴 ==='; journalctl -u cok-console --since '-2 min' --no-pager | tail -20 \r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

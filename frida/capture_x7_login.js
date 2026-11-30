@@ -579,21 +579,59 @@ Java.perform(function () {
     } catch (e) { emit('hook_fail', { what: 'SuperLogin', err: safeStr(e) }); }
 
     // ---------- 4) HTTP 请求(拿到真实 URL + 表单体) ----------
-    try {
-        var B = Java.use('okhttp3.Request$Builder');
-        var build = B.build.overload();
-        build.implementation = function () {
-            var req = build.call(this);
+    // 小七走 okhttp(插件 dex 自带 okhttp, 按 classloader 逐个 hook)。
+    // 关键: 登录后 /v1/smallaccount/login-smallaccounts 的**鉴权方式**(cookie / header)
+    // 藏在请求头里 —— 这里把 Request.headers() 一起抓出来。
+    function hookOkhttpForLoader(loader, tag) {
+        try {
+            var CF = Java.ClassFactory.get(loader);
+            var Bld = CF.use('okhttp3.Request$Builder');
+            var build = Bld.build.overload();
+            build.implementation = function () {
+                var req = build.call(this);
+                try {
+                    var hdrs = {};
+                    try {
+                        var hs = req.headers();
+                        var n = hs.size();
+                        for (var i = 0; i < n; i++) hdrs[safeStr(hs.name(i))] = safeStr(hs.value(i));
+                    } catch (e2) {}
+                    emit('http_request', {
+                        method: safeStr(req.method()),
+                        url: safeStr(req.url().toString()),
+                        headers: hdrs,
+                        loader: tag || ''
+                    });
+                } catch (e) {}
+                return req;
+            };
+            // okhttp 内部: Request.headers() 也可直接 hook
             try {
-                emit('http_request', {
-                    method: safeStr(req.method()),
-                    url: safeStr(req.url().toString())
-                });
-            } catch (e) {}
-            return req;
-        };
-        emit('hooked', { what: 'okhttp Request.Builder.build' });
-    } catch (e) { emit('hook_fail', { what: 'okhttp', err: safeStr(e) }); }
+                var Req = CF.use('okhttp3.Request');
+                Req.headers.implementation = function () {
+                    var ret = this.headers();
+                    try {
+                        var hdrs = {};
+                        var n = ret.size();
+                        for (var i = 0; i < n; i++) hdrs[safeStr(ret.name(i))] = safeStr(ret.value(i));
+                        if (Object.keys(hdrs).length) emit('req_headers', { url: safeStr(this.url().toString()), headers: hdrs, loader: tag || '' });
+                    } catch (e3) {}
+                    return ret;
+                };
+            } catch (e4) {}
+            emit('hooked', { what: 'okhttp Request.Builder.build(+headers) ' + (tag || '') });
+        } catch (e) { /* 该 loader 没有 okhttp */ }
+    }
+    // 遍历所有 classloader（插件 dex 里自带 okhttp）
+    Java.enumerateClassLoaders({
+        onMatch: function (loader) {
+            hookOkhttpForLoader(loader, '' + loader);
+        },
+        onComplete: function () {
+            // 兜底: 再试一次 boot loader
+            try { hookOkhttpForLoader(Java.classFactory.loader, 'boot'); } catch (e) {}
+        }
+    });
 
     // ---------- 4b) HttpURLConnection: 拿真实 URL / method / header ----------
     // 小七平台 SDK 的网络层不走 okhttp(抓包只看到 parse.com),

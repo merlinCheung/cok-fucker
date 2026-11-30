@@ -197,6 +197,8 @@ data class OperationsSnapshot(
     val shieldStatus: String,
     val automation: AutomationSettings,
     val shieldSlots: List<ShieldSlot>,
+    /** 保护罩「快到期自动续时」的设置与状态。 */
+    val shieldAutoRefresh: ShieldAutoRefresh = ShieldAutoRefresh(),
     val runningQueues: List<QueueStatus>,
     val speedupItems: List<SpeedupItem>,
     val huntDataAvailable: Boolean,
@@ -230,6 +232,9 @@ data class AllianceStatus(
     val donateReady: Boolean,
     val donateReason: String,
     val donateTiers: List<AllianceDonateTier>,
+    /** 没攒满进度、可以捐献的联盟科技数量(不只是在研那一个)。 */
+    val donateTargets: Int,
+    val donateTargetsList: List<AllianceDonateTarget>,
     val taskAcceptLeft: Int,
     val taskPublishLeft: Int,
     val publishedTasks: Int,
@@ -268,6 +273,17 @@ data class AllianceDonateTier(
     val contribute: String,
     val progress: String,
     val available: Boolean?,
+    /** 服务端标记资源不够(resFlag=1) —— 这种档位捐了也会失败。 */
+    val lackRes: Boolean = false,
+)
+
+/** 一个可以捐献的联盟科技(进度没攒满的都能捐)。 */
+data class AllianceDonateTarget(
+    val scienceId: String,
+    val level: Int,
+    val star: Int,
+    val percent: Int,
+    val researching: Boolean,
 )
 
 /** Observable evidence that saved automation is connected and being evaluated. */
@@ -331,6 +347,25 @@ data class ShieldItem(
     val count: Int,
 )
 
+/**
+ * 保护罩「快到期自动续时」的配置与运行状态。
+ *
+ * 定时检查保护罩剩余时间, 低于 [beforeMinutes] 就自动用背包里的保护罩道具续上
+ * (动作与网页「开启保护罩」按钮一样: onekeybuff.use)。
+ */
+data class ShieldAutoRefresh(
+    val enabled: Boolean = false,
+    /** 剩余多少分钟就自动续(0 = 不触发)。 */
+    val beforeMinutes: Int = 0,
+    /** 用哪个一键 buff 槽位: 0 = 跟随网页开罩用的槽位。 */
+    val slot: Int = 0,
+    /** 当前罩还剩多少秒。 */
+    val leftSeconds: Long = 0,
+    val lastNote: String = "",
+    /** waiting / success / failed。 */
+    val lastResult: String = "",
+)
+
 data class QueueStatus(
     val uuid: String,
     val queueId: String,
@@ -371,6 +406,12 @@ data class HuntStatus(
     val autoStamina: Boolean = false,
     /** 本次运行已经喝掉多少瓶体力药水。 */
     val staminaPotions: Int = 0,
+    /** 体力阈值自动启停: 总开关(开了才会按阈值自动开/自动停打怪)。 */
+    val staminaAuto: Boolean = false,
+    /** 体力 ≥ 该值时自动开启打怪(0 = 不自动开)。 */
+    val staminaAutoStart: Int = 0,
+    /** 体力 < 该值时自动停止打怪(0 = 不自动停)。 */
+    val staminaAutoStop: Int = 0,
 )
 
 /** Live progress of one native auto-hunt squad. */

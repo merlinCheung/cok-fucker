@@ -71,6 +71,13 @@ def stub_engine(client=None, date="2026-11-24"):
     eng.automation_state = {"rules": {}}
     eng.automation_history = []
     eng.settings = dict(cok_web.Engine.DEFAULT_SETTINGS)
+    # 把注册表里带 enabled_key 的任务开关**都打开**。
+    # ⚠️ 不开的话 `wants_run` 会把它们排除出 due 集合, 于是
+    # "全部任务都到期" 这类断言会**随任务增减而失效**(2026-11-25 加了
+    # 第 9 个任务 shield_refresh_tick 后, 这个测试就红了)。
+    for _spec in _tasks.REGISTRY.values():
+        if _spec.enabled_key:
+            eng.settings[_spec.enabled_key] = True
     eng._save_automation_history = lambda: None
     eng._hunter_active = lambda: False
     eng.offline_held = lambda: False
@@ -97,8 +104,13 @@ def _goods(target_id, price=10, already=0, limit=0):
             "price": price, "alreadyBuyTimes": already, "buyTimes": limit}
 
 
-def _install_mall(eng, goods_list, buy_ok=True):
-    """替换 cok_mall.list_mall / buy_mall_item,返回购买记录列表。"""
+def _install_mall(eng, goods_list, buy_ok=True, buy_err="999999"):
+    """替换 cok_mall.list_mall / buy_mall_item,返回购买记录列表。
+
+    buy_err: buy_ok=False 时返回的 errorCode。默认 "999999" 是**通用失败**
+      (可重试、不写账本)。传 "350173" 则模拟服务端"已达购买次数上限"
+      —— 那是一个"本周期买满"的信号, 应记 satisfied、本周期不再重试。
+    """
     buys = []
     eng.daemon.client = object()
 
@@ -109,7 +121,7 @@ def _install_mall(eng, goods_list, buy_ok=True):
         buys.append((str(mall_id), str(target_id), num))
         if buy_ok:
             return {"ok": True, "costNum": 10}
-        return {"ok": False, "errorCode": 350173, "error": "失败"}
+        return {"ok": False, "errorCode": buy_err, "error": "失败"}
 
     cok_mall.list_mall = fake_list
     cok_mall.buy_mall_item = fake_buy
@@ -243,6 +255,7 @@ def test_mall_buy_failure_not_recorded():
     eng = stub_engine()
     eng.mall_auto_buy = {"15": [{"targetId": "t3", "enabled": True, "num": 1,
                                  "period": "daily"}]}
+    # 通用失败(非 350173): 可能是网络/临时错, 下一轮应重试, 不写账本。
     buys = _install_mall(eng, [_goods("t3", already=0, limit=5)], buy_ok=False)
     try:
         eng._mall_tick()
@@ -252,6 +265,29 @@ def test_mall_buy_failure_not_recorded():
     check("失败后下一轮仍会重试", len(buys) == 2, "buys=%d" % len(buys))
     led = _store.task_ledger_get("acct-test", "mall_auto_buy", "15_t3", "2026-11-24")
     check("失败不写账本", led is None, str(led))
+
+
+def test_mall_buy_350173_records_satisfied():
+    """★ 买时服务端回 350173(已达购买次数上限) → 记 satisfied, 本周期不再重试。
+
+    粉尘商店(124)不下发可信的已买数, 预检查拦不住, 只能靠购买时的 350173
+    判定"买满了"。它**不是**通用失败: 若当通用失败每轮重试, 页面会刷一屏
+    "购买失败 350173"(线上实测过)。所以撞 350173 要和"已达上限"一视同仁。
+    """
+    _store.use_memory()
+    eng = stub_engine()
+    eng.mall_auto_buy = {"15": [{"targetId": "t4", "enabled": True, "num": 1,
+                                 "period": "daily"}]}
+    buys = _install_mall(eng, [_goods("t4", already=0, limit=5)],
+                         buy_ok=False, buy_err="350173")
+    try:
+        eng._mall_tick()
+        eng._mall_tick()
+    finally:
+        _restore_mall()
+    check("撞 350173 后本周期不再重试", len(buys) == 1, "buys=%d" % len(buys))
+    led = _store.task_ledger_get("acct-test", "mall_auto_buy", "15_t4", "2026-11-24")
+    check("记为 satisfied", led and led.get("status") == "satisfied", str(led))
 
 
 def test_mall_weekly_vs_daily_period_key():
@@ -302,6 +338,59 @@ def test_non_managed_task_equivalent_to_safe_tick():
     check("非 managed 任务走 _safe_tick", len(calls) == 1, "calls=%d" % len(calls))
     check("非 managed 不额外记账",
           eng._automation_rule("x").get("last_result") == "waiting")
+
+
+def test_non_managed_task_really_runs():
+    """★ 回归(2026-11-25 线上瘫了 24 小时): 非 managed 任务的 fn **真的**被执行。
+
+    ⚠️ 上面那条 `test_non_managed_task_equivalent_to_safe_tick` 把 `_safe_tick`
+    **mock 掉了**(只记录、不执行), 所以"少传一个 engine 参数"这种错它抓不到 ——
+    线上就是这么漏出去的: `run_task` 调 `engine._safe_tick(spec.fn)`, 而
+    `_safe_tick` 内部是 `fn(*args)`(**不传 engine**) ⇒ 注册表里的
+    `lambda eng: ...` 每轮都抛 "missing 1 required positional argument: 'eng'"
+    ⇒ 港口/天空之境/福利/积分/联盟/领地/面板 7 个自动任务全瘫, 只有商城
+    (managed=True, 直接 `spec.fn(engine)`)还在跑, 日志里刷了 8202 行 `<lambda> 失败`。
+
+    ⇒ 这里**用真的 `_safe_tick`**, 让 fn 真的跑起来。
+    """
+    eng = stub_engine()
+    seen = []
+    spec = _tasks.TaskSpec(key="x", label="x",
+                            fn=lambda e: seen.append(e), managed=False)
+    _tasks.run_task(eng, spec)
+    check("非 managed 任务的 fn 真的被执行了", len(seen) == 1,
+          "seen=%d" % len(seen))
+    check("fn 收到的就是引擎本身", bool(seen) and seen[0] is eng, repr(seen))
+
+
+def test_registry_tasks_all_callable():
+    """★ 注册表里每条任务的 fn 都得能被真的调用(签名对得上 engine)。
+
+    这是上面那个 bug 的通用版守卫: 任何一条任务的 fn 签名写错,
+    线上表现都是"任务静默不干活", 本地测试必须挡住。
+    """
+    eng = stub_engine()
+    ran = []
+
+    def probe(spec):
+        def fn(e):
+            ran.append(spec.key)
+        fn.__name__ = spec.key
+        return fn
+
+    for spec in _tasks.REGISTRY.values():
+        probe_spec = _tasks.TaskSpec(key=spec.key, label=spec.label,
+                                     fn=probe(spec), managed=False)
+        _tasks.run_task(eng, probe_spec)
+    check("每条任务都能被真的调用", len(ran) == len(_tasks.REGISTRY),
+          "ran=%d registry=%d" % (len(ran), len(_tasks.REGISTRY)))
+
+
+def test_task_fns_have_readable_names():
+    """任务函数要有名字 —— 否则日志里全是 '<lambda> 失败', 排障时看不出是谁炸的。"""
+    bad = [k for k, spec in _tasks.REGISTRY.items()
+           if getattr(spec.fn, "__name__", "") in ("", "<lambda>")]
+    check("所有任务函数都有可读名字", not bad, str(bad))
 
 
 # ---------------- Phase 2 独立时钟(_loop 节拍) ----------------
@@ -444,6 +533,9 @@ def main():
         test_mall_weekly_vs_daily_period_key,
         test_mall_waits_before_window,
         test_non_managed_task_equivalent_to_safe_tick,
+        test_non_managed_task_really_runs,
+        test_registry_tasks_all_callable,
+        test_task_fns_have_readable_names,
         test_due_work_all_due_when_fresh,
         test_advance_then_nothing_due,
         test_occupied_does_not_advance_due_time,

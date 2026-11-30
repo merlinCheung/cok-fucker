@@ -974,13 +974,17 @@ class AutoHunter(object):
       * 体力消耗按怪等级: 1 级怪 9 点 / 15 级怪 10 点(客户端 usePower 表)
       * 体力**不靠战斗返还**, 只随时间恢复, 约 **1 点 / 130 秒**
       * 行军+战斗很快(几十秒), 部队回来后 `army[].march` 归零
+
+    ★ 体力阈值自动停止(2026-11-25): `stop_stamina` > 0 时, 体力掉到阈值以下
+    就**自己停**(见 `run()` 里的判定), 不再无限期"等体力恢复"。
     """
 
     def __init__(self, client, level=1, num=50, troop_id=None, max_kills=0,
                  on_event=None, poll=2.0, wait_stamina=60.0,
                  squads=4, squad_spec=None, on_tick=None, min_stamina=None,
                  on_reconnect=None, max_reconnects=6, mix=1,
-                 auto_stamina=False, stamina_items=None, uid=None):
+                 auto_stamina=False, stamina_items=None, uid=None,
+                 stop_stamina=0, stop_stamina_fn=None):
         self.client = client
         self.level = int(level)
         self.num = int(num)
@@ -1018,6 +1022,14 @@ class AutoHunter(object):
         self.stamina_items = dict(stamina_items or {})
         # 账号 id(拉背包时用来落盘缓存); None = 不落盘
         self.uid = uid
+        # ★ 体力阈值自动停止(2026-11-25 新功能):
+        #   体力掉到 `stop_stamina` 以下就**自己停下来**, 把账号连接还给用户,
+        #   而不是像以前那样无限期"等体力恢复"。
+        #   `stop_stamina_fn` 是可选的**实时取值回调**(引擎传进来, 读的是
+        #   当前 settings)—— 用户在打怪途中改阈值, 下一轮就生效, 不用重启。
+        #   0 = 不启用自动停止(保持老行为)。
+        self.stop_stamina = max(0, int(stop_stamina or 0))
+        self.stop_stamina_fn = stop_stamina_fn
         # 是否已经试过拉背包(拉一次要 40~50 秒, 别反复拉)
         self._stamina_bag_tried = False
         # 上次拉背包的时间戳(秒): 距上次尝试拉取超过 BAG_REFRESH_TTL 秒时,
@@ -1170,6 +1182,32 @@ class AutoHunter(object):
         age = int(d.get("age") or 0)
         reqs = int(d.get("requests") or 0)
         return "这条连接活了 %d 秒 / 发了 %d 个请求" % (age, reqs)
+
+    def _auto_stop_threshold(self):
+        """当前生效的「体力自动停止阈值」。0 = 不自动停止。
+
+        取值优先级: `stop_stamina_fn()`(实时) → `stop_stamina`(启动时的快照)。
+
+        ⚠️ **阈值不会低于安全下限 `min_stamina`**: 安全下限是"低于它就不派队"的
+        底线, 停在这个阈值以上才是用户真正想要的"打到这个点就收手"。
+        如果用户把停止阈值设得比安全下限还低(比如 5 < 18), 那条阈值**永远够不到**
+        —— 体力在 18 就停派并转入"等恢复", 猎人于是无限期挂着, 用户的"自动停止"
+        形同虚设。所以这里抬到 `min_stamina`: 体力跌破安全线时**直接停**, 不再傻等。
+        """
+        v = 0
+        if self.stop_stamina_fn is not None:
+            try:
+                v = int(self.stop_stamina_fn() or 0)
+            except Exception:  # noqa: BLE001
+                v = 0
+        if v <= 0:
+            try:
+                v = int(self.stop_stamina or 0)
+            except Exception:  # noqa: BLE001
+                v = 0
+        if v <= 0:
+            return 0
+        return max(v, int(self.min_stamina or 0))
 
     def _read_stamina(self):
         st = read_stamina(self.client)
@@ -1600,6 +1638,22 @@ class AutoHunter(object):
                 if self._round <= 3 or self._round % 30 == 0:
                     self._emit("step", {"step": "stamina", "round": self._round})
                 st = self._read_stamina()
+                # ★★ 体力阈值自动停止(2026-11-25 新功能)★★
+                #   体力掉到阈值以下 ⇒ 猎人**自己停下来**(不是"等体力恢复")。
+                #   必须放在这里(猎人线程内): 只有猎人这条连接能读到实时体力 ——
+                #   引擎的轮询在猎人运行期是整轮跳过的(猎人独占账号连接),
+                #   指望引擎去判"要不要停"根本拿不到体力。
+                #   停下来之后 `run()` 收尾会 emit("done") ⇒ 引擎归还账号锁 +
+                #   关掉猎人连接 ⇒ 网页轮询恢复, 用户随时可以再开。
+                _stop_thr = self._auto_stop_threshold()
+                if _stop_thr > 0:
+                    _cur = st.get("stamina")
+                    if _cur is not None and int(_cur) < _stop_thr:
+                        _note = ("体力 %d 低于自动停止阈值 %d, 已自动停止"
+                                 % (int(_cur), _stop_thr))
+                        self.state["note"] = _note
+                        self.stop(_note)
+                        break
                 # 服务端当前可打的最高怪等级(读一次就够, **放在第一条命令之后**)。
                 # 用途: 用户把等级设到"世界上还没刷出来的"等级时, 页面能直接告诉他
                 # "服务端最高只能打到 N 级"(2026-11-16: 一直空转却看不出原因)。

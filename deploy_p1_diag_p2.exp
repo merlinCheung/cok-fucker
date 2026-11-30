@@ -1,0 +1,71 @@
+#!/usr/bin/expect -f
+# 问题1: 部署 cok_engine.py(删掉有害的账本涂改补丁, 让商城显示实时真值)。
+# 问题2: 同趟拉"宽时间窗"日志, 实证日常任务为什么不执行(不猜)。
+set timeout 150
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set local_dir "/Users/a1234/workspace/me/cok"
+set deploy_dir "/root/cok-deploy"
+set ts [exec date +%Y%m%d_%H%M%S]
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    $local_dir/cok/core/cok_engine.py $user@$host:/tmp/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== DIFF cok_engine.py(应只有删掉 _overlay_mall_limit 这一段) ====='\r"
+expect -re "root@.*(#|\\$) "
+send "diff -u $deploy_dir/cok/core/cok_engine.py /tmp/cok_engine.py | head -80 || true\r"
+expect -re "root@.*(#|\\$) "
+
+send "mkdir -p $deploy_dir/_bak_p1_$ts && cp $deploy_dir/cok/core/cok_engine.py $deploy_dir/_bak_p1_$ts/ && echo '已备份 _bak_p1_$ts'\r"
+expect -re "root@.*(#|\\$) "
+
+send "cp /tmp/cok_engine.py $deploy_dir/cok/core/cok_engine.py && cd $deploy_dir && python3 -c \"import ast; ast.parse(open('cok/core/cok_engine.py').read()); print('语法 OK')\"\r"
+expect -re "root@.*(#|\\$) "
+
+send "systemctl restart cok-console && sleep 6 && systemctl is-active cok-console\r"
+expect -re "root@.*(#|\\$) "
+send "curl -s -o /dev/null -w 'HTTP=%{http_code}\\n' http://127.0.0.1:8770/\r"
+expect -re "root@.*(#|\\$) "
+
+# ===== 问题2 实证: 近 60 分钟各类事件计数 =====
+send "echo '===== 近60分钟事件计数(踢/退避/成功轮询/任务) ====='\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --since '-60 min' --no-pager | grep -c '连接被服务端关闭' | xargs echo '连接被服务端关闭:'\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --since '-60 min' --no-pager | grep -c '踢下线' | xargs echo '踢下线:'\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --since '-60 min' --no-pager | grep -c '退避' | xargs echo '退避:'\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --since '-60 min' --no-pager | grep -cE '\"kind\": \"state\"|watch=' | xargs echo '成功state事件:'\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --since '-60 min' --no-pager | grep -cE '福利|welfare|dock_|sky_|mall_auto' | xargs echo '日常任务事件:'\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== 各账号 settings 里 autoPoll/自动化 开关(全量) ====='\r"
+expect -re "root@.*(#|\\$) "
+send "python3 /tmp/diag_all_ledger.py 2>&1 | sed -n '/各账号关键开关/,\$p' | head -20\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== 近3分钟原始日志尾巴(看引擎每轮在干嘛) ====='\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --since '-3 min' --no-pager | tail -25\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof
+puts "\n===P1_DEPLOY_P2_DIAG_DONE==="

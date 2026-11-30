@@ -605,13 +605,22 @@ pfId = <渠道段> + ":" + platformToken
     / `al.callhelp {queueId, qType}`(请求帮助) / `al.helpall`(帮助全体)
     / `al.science.donate {scienceId, option}`(捐献科技)
   * 读取有 60 秒节流(`ALLIANCE_MIN_INTERVAL`), 避免拖慢每轮轮询
-  * 捐献有前置检查: 在研科技进度已满(已是"可研究状态", E100126)时**不发命令**,
+  * 捐献有前置检查: 目标科技进度已满(已是"可研究状态", E100126)时**不发命令**,
     直接提示原因, 免得只回一个没头没脑的 E000000
-  * **联盟自动捐献**(开关 `allianceDonate`): 随机挑一个开放档位捐给正在研究的科技,
-    **进度满就停**; 只发 `al.science.donate` 一条命令, 绝不碰 `al.science.research`
-    (花金币重置研究)和 `al.targetscience.set`(改捐献目标)
+  * ⚠⚠ **`al.science.donate` 的 `scienceId`/`option` 必须显式发成 SFS INT(0x04)**
+    (2026-11-30 定位并修复): 裸 python int 会被编成 BYTE(0x02), 服务端解析
+    参数失败 → 一律 `E000000`("参数类型/结构错", 不是"账号被拒")。
+    修好后真服正向验证通过(进度 +40/+260), 线上每轮捐成 6~8 次。
+    详见 ALLIANCE.md「捐献已正向验证」。
+  * **联盟自动捐献**(开关 `allianceDonate`, 2026-11-26 重写 / **2026-11-30 修好**):
+    **轮转**给**所有**没攒满进度的联盟科技捐(不再只盯"在研"那一个 —— 科技树里
+    每个科技都有独立进度条, 客户端每个格子都有捐献按钮); 单个科技被拒只停这个
+    科技、换下一个; 撞上冷却(`E100160`)才停整轮; 一轮最多碰 12 个科技
+    (保护共享连接)。只发 `al.science.donate` 一条命令, 绝不碰
+    `al.science.research`(花金币重置研究)和 `al.targetscience.set`(改捐献目标)
     档位模式 `allianceDonateTier` = random/cheapest/low/mid/high,
     单轮上限 `allianceDonateMax` 默认 20 次
+    ⚠ `option` 是 **1-based**(低=1/中=2/高=3, 2026-11-30 真捐验证), 见 ALLIANCE.md
   * **联盟自动签到**(`allianceSignIn`): 每天领一次。领奖命令是
     **`alliance.signIn.reward`(无参)** —— 注意不是 `signIn.reward`(那个回 102192
     "功能未开启")。状态从 `al.mission.show` 的 `alliance_sign_in.signInReward_state` 读。

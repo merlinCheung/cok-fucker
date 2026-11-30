@@ -1,0 +1,28 @@
+#!/usr/bin/expect -f
+# 通用远端上传(111.229.48.195)
+#
+# 用法:
+#   expect cok/tools/remote_scp.exp <本地路径> <远端路径>
+#   expect cok/tools/remote_scp.exp cok/core/cok_alliance.py /root/cok-deploy/cok/core/
+set timeout 180
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+if {$argc < 2} {
+    puts "用法: expect remote_scp.exp <本地路径> <远端路径>"
+    exit 1
+}
+set src [lindex $argv 0]
+set dst [lindex $argv 1]
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password $src $user@$host:$dst
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    timeout { puts "SCP 超时"; exit 1 }
+    eof { }
+}
+expect eof
+puts "SCP 完成: $src -> $dst"

@@ -1,0 +1,35 @@
+#!/usr/bin/expect -f
+set timeout 90
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set deploy_dir "/root/cok-deploy"
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    /Users/a1234/workspace/me/cok/probe_ctx_time.py $user@$host:/tmp/probe_ctx_time.py
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 系统时间 / 时区 ==='; date; cat /etc/timezone 2>/dev/null; timedatectl 2>/dev/null | head -5\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== ctx() 时间复刻探针 ==='; cd $deploy_dir && python3 /tmp/probe_ctx_time.py 2>&1\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 日志里有没有在刷未到购买时段 ==='; journalctl -u cok-console --no-pager --since -6h | grep -E '未到购买时段|购买时段|not_before' | tail -10 || echo '(无)'\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

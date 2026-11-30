@@ -57,6 +57,7 @@ import cok_dock  # noqa: E402
 import cok_sky  # noqa: E402
 import cok_welfare  # noqa: E402
 import cok_scoremall  # noqa: E402
+import cok_mall  # noqa: E402
 import cok_alliance  # noqa: E402
 import cok_assist  # noqa: E402
 import cok_daily_quest  # noqa: E402
@@ -208,6 +209,37 @@ ACCOUNT_REQUIRED = ("pfId", "gameUid", "deviceId", "uuid",
 #    实际跑的是内置凭据里的主号)。
 # 需要连游戏服的操作(会占用账号连接)。set-setting / hook-test 是纯本地的,
 # 不在这个名单里, 因此不会被慢轮询堵住。
+
+#: **官方 cn1 包(微博/微信登录)的 pfId 本来就是空的** ——
+#: 真机 LoginCommand 里 pfId 字段是空的, 身份靠 uuid + gameUid + deviceId,
+#: pf 固定为 "cn1"(2026-11-27 真机 trace 实测)。
+#: 硬要求 pfId 会把这个号判成"凭据不完整" -> 引擎静默改用内置账号 ->
+#: **跑的是另一个号**(同 2026-10-31 果盘那次坑)。
+#: 所以: pfId 为空**只有在 pf 属于 cn1 官方渠道时**才允许。
+ACCOUNT_REQUIRED_EXCEPT_CN1 = ("gameUid", "deviceId", "uuid",
+                               "signCode", "host", "port")
+
+
+def account_missing_fields(acc, required=None):
+    """这个账号缺哪些**必需**字段(按渠道放行合法的空值)。
+
+    官方 cn1 包的 pfId 合法为空(见 ACCOUNT_REQUIRED_EXCEPT_CN1 的说明),
+    所以这里按账号自己的 pf 判断, 而不是无脑要求 pfId 非空。
+    """
+    if not isinstance(acc, dict):
+        return list(required or ACCOUNT_REQUIRED)
+    fields = required if required is not None else ACCOUNT_REQUIRED
+    pf = str(acc.get("pf") or "").strip()
+    # cn1 官方渠道: pfId / platformToken 都合法为空
+    if pf in ("cn1", "cn_cn1"):
+        fields = ACCOUNT_REQUIRED_EXCEPT_CN1
+    out = []
+    for k in fields:
+        val = acc.get(k)
+        if not val:
+            out.append(k)
+    return out
+
 #: 港口功能未开启的服务端错误码(文本 102192 = "功能未开启, 敬请期待")
 #: 服务端可能把它当字符串返回, 比较前统一转 int
 DOCK_DISABLED_CODE = 102192
@@ -230,6 +262,7 @@ GAME_SERVER_ACTIONS = frozenset((
     "sign", "claim", "reconnect", "autoshield", "shield", "speedup",
     "queues", "shieldslots", "hunt", "refresh-now", "dock", "sky", "locate", "welfare",
     "score", "assist-onekey", "alliance", "bag-refresh",
+    "mall",
 ))
 
 #: 账号级操作: 由 EngineManager 处理(影响全局注册表 / 运行集), 不路由到单个引擎。
@@ -288,7 +321,7 @@ _STATE_TTL = 6.0  # 秒 (> 前端 5s 轮询, 命中率高)
 # ⚠ 只有列在这里的文件名能被 `_resource()` 取到 —— 直接拿 URL 里的
 #   字符串去拼路径会让 `../../etc/passwd` 这类请求读到仓库外的文件。
 _RES_FILES = ("cok_webui.html", "cok_webui.css", "cok_webui.js",
-              "cok_admin.html", "cok_login.html")
+              "cok_admin.html", "cok_login.html", "cok_webui_neo.html")
 
 
 def _resource(name):
@@ -423,6 +456,8 @@ from types import ModuleType as _ModuleType
 
 __all_shared__ = [
     'ACCOUNT_REQUIRED',
+    'ACCOUNT_REQUIRED_EXCEPT_CN1',
+    'account_missing_fields',
     'ADB_CANDIDATES',
     'ASSIST_RES_TYPES',
     'ASSIST_SCIENCE_TYPE',
@@ -479,6 +514,7 @@ __all_shared__ = [
     'cok_paths',
     'cok_rally',
     'cok_scoremall',
+    'cok_mall',
     'cok_sky',
     'cok_stamina',
     'cok_users',

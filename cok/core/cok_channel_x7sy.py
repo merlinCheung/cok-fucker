@@ -89,6 +89,10 @@ HOST_USER = "user.x7sy.com"
 HOST_JAPI = "japi.x7sy.com"
 HOST_MARKET = "market.x7sy.com"
 
+#: 小七游戏的 pf 前缀（真机实测）: "ewanqf:" + 合作方id(1230) + 小账号 guid
+#: 例: guid=144206527 -> ewanqf:1230144206527（与 Cocos2dxPrefsFile.xml 一致）
+X7_PF_PREFIX = "ewanqf:1230"
+
 #: IV 字符表(so 里 "0123456789abcdefghijklmnopqrstuvwxyz")
 _IV_ALPHA = string.digits + string.ascii_lowercase
 
@@ -191,7 +195,7 @@ def _make_signature(c, r, ts, tail=X7_SIGN_TAIL):
 # --------------------------------------------------------------------------
 # 请求层
 # --------------------------------------------------------------------------
-def _post(host, path, params, public=False, timeout=20):
+def _post(host, path, params, public=False, timeout=20, cookie="", verbose=False):
     """POST 一个加密接口, 返回 (http_status, 响应明文 dict 或 None)。
 
     路径是明文(如 "/user/auto_login"), 这里加密后拼到 /ga.do/ 后面。
@@ -200,6 +204,9 @@ def _post(host, path, params, public=False, timeout=20):
       c = base64url(iv||AES256-CBC(json))
       s, body = _make_signature(c, iv, ts, rand32)
       POST /ga.do/<encrypt(path)>  form: {r, c, s, t}
+
+    cookie: 会话 token(如 tokenkey)。小七的 /v1/* 接口靠 cookie/header 鉴权,
+            具体形式待真机抓包确认; 先按 cookie 发。
     """
     url = "https://%s/ga.do/%s%s" % (
         host, "public/" if public else "", encrypt(path))
@@ -212,13 +219,19 @@ def _post(host, path, params, public=False, timeout=20):
     s, _body = _make_signature(c, r, ts)
 
     body = urllib.parse.urlencode({"r": r, "c": c, "s": s, "t": ts}).encode("ascii")
-    req = urllib.request.Request(url, data=body, headers={
+    headers = {
         "Content-Type": "application/x-www-form-urlencoded",
         "User-Agent": _UA,
         "Accept": "*/*",
         "Connection": "Keep-Alive",
         "Accept-Encoding": "gzip, deflate",
-    })
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(url, data=body, headers=headers)
+    if verbose:
+        print("[x7] POST %s (public=%s, cookie=%s)" % (
+            url.split("?")[0][:120], public, "yes" if cookie else "no"))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
@@ -246,6 +259,46 @@ def login(account, password, channel=None, verbose=False):
     return channel_login(account, password, channel=channel, verbose=verbose)
 
 
+def _fetch_roles(small, tokenkey="", verbose=False):
+    """用登录返回的小号信息(guid/gid)调 /v1/smallaccount/login-smallaccounts
+    拿到"小号在这个游戏下的角色列表"(roleId/roleName/serverId)。
+
+    对应真机: 小七登录后, SuperSDK 会调这个接口拿到角色。
+
+    鉴权: 请求体只带 {gameType, gid}, tokenkey 走 cookie/header(具体形式待
+    真机抓包确认)。先按最常见形式(cookie)发, 失败时返回 None ——
+    不影响主登录流程(pfId 已能从 guid 直接拼出)。
+
+    返回 [{guid, roleId, roleName, serverId, pfId, gameUid}, ...] 或 None。
+    """
+    guid = str(small.get("guid") or "")
+    gid = str(small.get("gid") or "")
+    if not guid or not gid:
+        return None
+    status, data = _post(HOST_MARKET, "/v1/smallaccount/login-smallaccounts",
+                         {"gameType": "1", "gid": gid}, public=True,
+                         cookie=tokenkey, verbose=verbose)
+    if status != 200:
+        if verbose:
+            print("[x7] login-smallaccounts http=%s (鉴权待确认, 跳过)" % status)
+        return None
+    roles = data.get("smallAccountRoleList") or []
+    out = []
+    for role in roles:
+        rguid = str(role.get("guid") or guid)
+        # pfId 与超能令同构: "ewanqf:" + 合作方id(1230) + 小账号 guid
+        # (真机实测: 1230 + 144206527 = 1230144206527, 见 Cocos2dxPrefsFile.xml)
+        out.append({
+            "guid": rguid,
+            "roleId": str(role.get("roleId") or ""),
+            "roleName": role.get("roleName") or "",
+            "serverId": role.get("serverId") or "",
+            "pfId": X7_PF_PREFIX + rguid,
+            "gameUid": str(role.get("roleId") or ""),
+        })
+    return out or None
+
+
 def channel_login(account, password, channel=None, verbose=False):
     """小七账号密码 -> 平台身份。
 
@@ -259,7 +312,9 @@ def channel_login(account, password, channel=None, verbose=False):
         tokenkey       小七平台会话 token
         jwtString      小七平台 JWT(免密登录用)
         mid / guid    小七的 mid 与小号 guid
-        pfId           游戏服认的平台身份(经 SuperSDK 换 eWan openid 后才有)
+        pfId           游戏服认的平台身份(由 guid 直接拼出: ewanqf:1230<guid>)
+        roles          /v1/smallaccount/login-smallaccounts 返回的角色列表
+                       (鉴权确认前可能为空; 为空时 pfId 仍可用于入库存+登录)
     """
     account = str(account or "").strip()
     password = str(password or "")
@@ -291,6 +346,8 @@ def channel_login(account, password, channel=None, verbose=False):
 
     member = data.get("member_data") or {}
     small = data.get("smallaccount") or {}
+    guid = str(small.get("guid") or "")
+    gid = str(small.get("gid") or "")
     out = {
         "ok": True,
         "succeeded": True,
@@ -302,11 +359,22 @@ def channel_login(account, password, channel=None, verbose=False):
         "mid": member.get("mid") or "",
         "username": member.get("username") or account,
         "phone": member.get("phone") or "",
-        "guid": small.get("guid") or "",
-        "gid": small.get("gid") or "",
+        "guid": guid,
+        "gid": gid,
         "smallAccountName": small.get("smallaccount_name") or "",
         "isSvip": data.get("isSvip"),
     }
+    # pfId 直接拼: "ewanqf:" + 合作方id + 小账号 guid
+    # (真机实测: ewanqf:1230144206527, 与超能令 "openid." + pfId 同构)
+    if guid:
+        out["pfId"] = X7_PF_PREFIX + guid
+    # 角色列表(可选; 鉴权方式待真机抓包确认, 失败不影响 pfId)
+    roles = _fetch_roles(small, tokenkey=out.get("tokenkey") or "", verbose=verbose)
+    if roles:
+        out["roles"] = roles
+        # 统一身份列表: cok_channel_login.login() 会调 list_identities(res) 填
+        # res["identities"]; 这里预填好(带角色), 省一次二次解析。
+        out["identities"] = list_identities(out)
     return out
 
 
@@ -350,24 +418,36 @@ def channel_login_by_token(account, tokenkey, jwt_string="", verbose=False):
 def list_identities(res, verbose=False):
     """小七账号下的游戏身份列表。
 
-    小七只有**一个**游戏身份(不像果盘有一堆小号), 但仍按统一格式返回列表,
-    方便网页/安卓那套"勾选加入"的 UI 复用。
+    小七一个账号只有一个小号, 但可能有多角色(roles)。优先返回 roles 里的
+    角色(带 roleId/serverId), 没有 roles 时退回单条(只有 pfId)。
+
+    返回统一格式列表, 方便网页/安卓那套"勾选加入"的 UI 复用。
     """
-    items = []
     res = res or {}
+    roles = res.get("roles") or []
+    if roles:
+        return [{
+            "perGameId": r.get("guid") or res.get("guid") or "",
+            "pfId": r.get("pfId") or res.get("pfId") or "",
+            "name": r.get("roleName") or r.get("guid") or res.get("account") or "",
+            "hasCharacter": True,
+            "serverId": r.get("serverId") or "",
+            "gameUid": r.get("roleId") or r.get("gameUid") or "",
+        } for r in roles]
     guid = res.get("guid") or ""
     name = res.get("smallAccountName") or res.get("username") or res.get("account") or ""
     if not guid and not name:
-        return items
-    items.append({
+        return []
+    return [{
         "perGameId": guid,
         "pfId": res.get("pfId") or "",
         "name": name or guid,
-        "hasCharacter": bool(res.get("hasCharacter")),
+        # 小七账号登录后至少有一个小号; 有没有角色由 build_account 到游戏服
+        # 解析确认(解析不出就是还没开号), 这里先按"有"算, 不误拦。
+        "hasCharacter": bool(res.get("hasCharacter", True)),
         "serverId": res.get("serverId") or "",
         "gameUid": res.get("gameUid") or "",
-    })
-    return items
+    }]
 
 
 def build_account(pf_id, platform_token="", gamesvc=None, channel=None):

@@ -43,7 +43,7 @@ class FakeClient(object):
         self.stamina = 100
         self._seq = 0
 
-    def call(self, cmd, params=None, retries=1):
+    def call(self, cmd, params=None, retries=1, timeout=None):
         if cmd == "world.user.march":
             return {"__params__": {
                 "army": [dict(v) for v in self.army.values()],
@@ -405,7 +405,7 @@ def main():
         def __init__(self, params):
             self.params = params
 
-        def call(self, cmd, params=None, retries=1):
+        def call(self, cmd, params=None, retries=1, timeout=None):
             assert cmd == "autoQueue.data", cmd
             return {"__params__": dict(self.params)}
 

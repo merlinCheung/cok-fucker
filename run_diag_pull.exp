@@ -1,0 +1,30 @@
+#!/usr/bin/expect -f
+set timeout 60
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+set local_file "/Users/a1234/workspace/me/cok/diag_pull.sh"
+set remote_file "/tmp/diag_pull.sh"
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password $local_file $user@$host:$remote_file
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "bash /tmp/diag_pull.sh 2>&1\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

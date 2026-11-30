@@ -15,6 +15,13 @@
 
 用法:
   python3 retest_donate_poll.py --minutes 40
+
+> ⚠⚠ **2026-11-30 更新**: 本脚本原本用**裸 python int** 发 `option`, 而
+> `cok_sfs.encode_value()` 会把 0~255 的 int 编成 **BYTE(0x02)** ——
+> 服务端解析参数失败, 一律回 `E000000`。这正是"自动捐献一直捐不出去"的根因
+> (不是账号被拒/冷却)。现在改成显式 `TypedInt(x, SFS_INT)`。
+> `option` 的取值已定死为 **1-based**(低=1/中=2/高=3), 2026-11-30 真服真捐验证。
+> 详见 `cok/docs/ALLIANCE.md`「捐献已正向验证」。
 """
 import argparse
 import json
@@ -26,11 +33,13 @@ sys.path.insert(0, os.path.join(HERE, "..", "core"))
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
 from cok_client import CokClient, load_account  # noqa: E402
 from cok_alliance import DONATE_STOP, _call, read_science  # noqa: E402
+from cok_sfs import TypedInt, SFS_INT  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ACCOUNT_UID = "<uid-main>"
 ACCOUNT = os.path.join(HERE, "accounts", "%s.json" % ACCOUNT_UID)
-OPTION_CANDIDATES = (0, 1, 2, 3)
+#: option 是 **1-based**(低=1/中=2/高=3), 2026-11-30 真服真捐验证
+OPTION_CANDIDATES = (1, 2, 3)
 
 
 def log(msg):
@@ -114,7 +123,8 @@ def try_donate(c, sid):
         cd_retry = 0
         while True:
             ok, p, code, msg = _call(c, "al.science.donate",
-                                     {"scienceId": int(sid), "option": opt})
+                                     {"scienceId": TypedInt(int(sid), SFS_INT),
+                                     "option": TypedInt(opt, SFS_INT)})
             rec = {"option": opt, "ok": ok, "errorCode": code, "error": msg}
             if ok:
                 rec["params"] = {k: v for k, v in p.items() if not k.startswith("_cok_")}

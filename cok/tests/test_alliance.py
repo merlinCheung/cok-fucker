@@ -31,6 +31,10 @@ def check(name, cond, detail=""):
                          ("  — " + detail) if detail else ""))
     if not cond:
         FAILED.append(name)
+        # ⚠ 必须**抛异常**: 否则 pytest 只看函数有没有抛错, 会把"check 失败"
+        #   的用例算成 passed —— 2026-11-30 发现上一轮改造的 19 个用例里有
+        #   2 个其实一直是红的, 但 pytest 报"全部通过"。
+        raise AssertionError("%s%s" % (name, ("  — " + detail) if detail else ""))
     return bool(cond)
 
 
@@ -297,28 +301,37 @@ def test_help_and_donate_write():
     c2 = FakeClient({"al.helpall": {"success": True}})
     check("帮助全体成功", cok_alliance.help_all(c2).get("ok") is True)
 
-    # 捐献: 服务端拒 -> 按该档位的候选编码依次试
+    # 捐献: 服务端拒 -> 原样带回错误码
     # ⚠ 期望值从 DONATE_TIERS 推导 —— 编码定死后(单候选)这套断言依然成立
     low_opts = list(cok_alliance.DONATE_TIERS[0][2])
-    c3 = FakeClient({"al.science.donate": {"errorCode": "E000000"}})
+    c3 = FakeClient({"al.science.donate": {"errorCode": "E000000"},
+                     "al.science.fresh": FRESH})
     r3 = cok_alliance.donate(c3, 251600, "low")
-    check("捐献全档被拒时报错", r3.get("ok") is False)
-    check("捐献试了该档位的全部 option 候选",
-          [x[1]["option"] for x in c3.calls] == low_opts,
-          "试了 %s, 期望 %s" % ([x[1]["option"] for x in c3.calls], low_opts))
+    d3 = [x for x in c3.calls if x[0] == "al.science.donate"]
+    check("捐献被拒时报错", r3.get("ok") is False)
+    check("捐献只发一次(档位编码已定死, 不再盲试候选)",
+          len(d3) == 1, "发了 %s 次" % len(d3))
     check("捐献参数含 scienceId 与 option",
-          all(set(x[1].keys()) == {"scienceId", "option"} for x in c3.calls),
-          str(c3.calls))
+          all(set(x[1].keys()) == {"scienceId", "option"} for x in d3),
+          str(d3))
     check("失败时带出错误码 E000000", r3.get("errorCode") == "E000000")
 
     # 服务端接受第一个 option 时应立即停
-    c4 = FakeClient({"al.science.donate": {"success": True}})
+    c4 = FakeClient({"al.science.donate": {"success": True},
+                     "al.science.fresh": FRESH})
     r4 = cok_alliance.donate(c4, 251600, "low")
     check("捐献成功", r4.get("ok") is True)
-    check("成功后只发一次", len(c4.calls) == 1, str(c4.calls))
-    check("高档 option = 低档 option + 2",
-          cok_alliance.DONATE_TIERS[2][2][0] == cok_alliance.DONATE_TIERS[0][2][0] + 2,
-          "高档 %s, 低档 %s" % (cok_alliance.DONATE_TIERS[2][2], cok_alliance.DONATE_TIERS[0][2]))
+    check("成功后只发一次捐献命令",
+          len([x for x in c4.calls if x[0] == "al.science.donate"]) == 1, str(c4.calls))
+    check("低档 option = 1(1-based, native 实证)",
+          cok_alliance.DONATE_TIERS[0][2][0] == 1,
+          str(cok_alliance.DONATE_TIERS[0][2]))
+    check("中档 option = 2(1-based; 老代码发 1 会捐成低档!)",
+          cok_alliance.DONATE_TIERS[1][2][0] == 2,
+          str(cok_alliance.DONATE_TIERS[1][2]))
+    check("高档 option = 3(1-based)",
+          cok_alliance.DONATE_TIERS[2][2][0] == 3,
+          str(cok_alliance.DONATE_TIERS[2][2]))
 
 
 # ---------------------------------------------------------------------------
@@ -347,13 +360,36 @@ def test_summary():
 
     st2 = {
         "science": {"list": [{"scienceId": "251600", "researching": True,
-                              "full": False, "percent": 40}],
+                              "full": False, "percent": 40,
+                              "currentPro": 51200, "needPro": 128000}],
                     "researching": "251600"},
         "donatePanel": {"ok": True, "canDonate": True, "tiers": [{"key": "low"}]},
         "task": {}, "mission": {}, "shop": {},
     }
     s2 = cok_alliance.summary(st2)
     check("summary: 未满进度 -> 可以捐", s2.get("donateReady") is True)
+    check("summary: 可捐目标数 = 1", s2.get("donateTargets") == 1,
+          str(s2.get("donateTargets")))
+
+    # ★ 在研的满了, 但还有别的未满科技 -> 仍然可以捐(用户报的 bug)
+    st3 = {
+        "science": {"list": [
+            {"scienceId": "251600", "researching": True, "full": True,
+             "percent": 100, "currentPro": 96000, "needPro": 96000},
+            {"scienceId": "254500", "researching": False, "full": False,
+             "percent": 55, "currentPro": 3300, "needPro": 6000}],
+            "researching": "251600"},
+        "donatePanel": {"ok": True, "canDonate": True, "tiers": [{"key": "low"}]},
+        "task": {}, "mission": {}, "shop": {},
+    }
+    s3 = cok_alliance.summary(st3)
+    check("summary: 在研满了但还有别的科技 -> 仍然可以捐",
+          s3.get("donateReady") is True, str(s3.get("donateReason")))
+    check("summary: 可捐目标数 = 1(只有那个未满的)",
+          s3.get("donateTargets") == 1, str(s3.get("donateTargets")))
+    check("summary: 列出可捐目标",
+          (s3.get("donateTargetsList") or [{}])[0].get("scienceId") == "254500",
+          str(s3.get("donateTargetsList")))
 
 
 # ---------------------------------------------------------------------------
@@ -371,6 +407,23 @@ SCI_HALF = {
         {"scienceId": 251600, "level": 2, "star": 5, "currentPro": 40000,
          "needPro": 128000, "totalPro": 640000, "startTime": 1793360409594,
          "finishTime": 1793432591994, "speedUp": False},
+    ],
+}
+
+#: 2026-11-26 用户报的 bug 用的场景:
+#:   在研的科技**已满**(不能捐了), 但其它科技还有进度、还能捐
+#:   —— 老逻辑到这里就整轮收工, 一个都捐不出去。
+SCI_MULTI = {
+    "allianceScience": [
+        {"scienceId": 251600, "level": 4, "star": 5, "currentPro": 96000,
+         "needPro": 96000, "totalPro": 480000, "startTime": 1795649683837,
+         "finishTime": 1795714284637, "speedUp": False},
+        {"scienceId": 254500, "level": 0, "star": 2, "currentPro": 3300,
+         "needPro": 6000, "totalPro": 3300, "startTime": 0, "finishTime": 0},
+        {"scienceId": 254900, "level": 0, "star": 5, "currentPro": 5100,
+         "needPro": 6000, "totalPro": 5100, "startTime": 0, "finishTime": 0},
+        {"scienceId": 253300, "level": 3, "star": 4, "currentPro": 30000,
+         "needPro": 30000, "totalPro": 30000, "startTime": 0, "finishTime": 0},
     ],
 }
 
@@ -393,14 +446,14 @@ class SeqClient(object):
 
 
 def test_auto_donate_basic():
-    # 1) 没有在研科技
+    # 1) 科技全都满了 -> 没有可捐目标, 不发任何捐献命令
     c = FakeClient({"science.data.init": {"allianceScience": [
-        {"scienceId": 250000, "currentPro": 10, "needPro": 100,
+        {"scienceId": 250000, "currentPro": 100, "needPro": 100,
          "startTime": 0, "finishTime": 0}]}})
     r = cok_alliance.auto_donate(c)
-    check("auto: 没有在研科技就停",
-          r.get("stop") == "当前没有正在研究的联盟科技", str(r.get("stop")))
-    check("auto: 没有在研时不发任何命令",
+    check("auto: 没有可捐目标就停",
+          "攒满" in (r.get("stop") or ""), str(r.get("stop")))
+    check("auto: 没有目标时不发任何捐献命令",
           not [x for x in c.calls if x[0].startswith("al.science.donate")])
 
     # 2) 科技已满 -> 立即停, 不发捐献命令
@@ -410,6 +463,62 @@ def test_auto_donate_basic():
           r2.get("capReached") is True, str(r2.get("stop")))
     check("auto: 科技已满时不再发捐献命令",
           not [x for x in c2.calls if x[0] == "al.science.donate"])
+
+
+def test_auto_donate_covers_all_targets():
+    """★ 用户报的 bug: 在研科技满了之后, 其它未满的科技也要能被捐到。
+
+    老逻辑只认 researching 那一个 -> 第一个满了整轮就收工。
+    """
+    script = {
+        "science.data.init": SCI_MULTI,
+        "al.science.fresh": FRESH,
+        "al.science.donate": {"success": True},
+    }
+    c = SeqClient(script)
+    r = cok_alliance.auto_donate(c, tier_mode="low", max_iter=10)
+    sids = [a.get("scienceId") for a in (r.get("acted") or [])]
+    check("auto: 候选目标 = 所有未满的科技(2 个)", r.get("targets") == 2,
+          str(r.get("targets")))
+    check("auto: 捐到了非在研的科技", set(sids) == {"254500", "254900"}, str(sids))
+    check("auto: 在研的(已满)科技不会被捐", "251600" not in sids, str(sids))
+    check("auto: 覆盖了 2 个科技", len(set(sids)) == 2, str(sids))
+    check("auto: accepted 计数对得上", r.get("accepted") == len(sids), str(r))
+    # 轮转: 第一次应该先到百分比更高的(离满最近)那个
+    check("auto: 优先捐离满最近的科技", sids[0] == "254900", str(sids))
+
+
+def test_auto_donate_single_reject_does_not_stop_round():
+    """单个科技被拒(E000000)只停这个科技, 换下一个继续 —— 老逻辑一遇错就收工。"""
+    class OneReject(object):
+        """第一个 scienceId 捐会被拒, 其它都成功。"""
+
+        def __init__(self, script, reject_id):
+            self.script = script
+            self.reject_id = reject_id
+            self.calls = []
+
+        def call(self, cmd, params=None, retries=1):
+            self.calls.append((cmd, params))
+            if cmd == "al.science.donate" and \
+                    str(params.get("scienceId")) == self.reject_id:
+                return {"__params__": {"errorCode": "E000000"}}
+            r = self.script.get(cmd)
+            if r is None:
+                return {"__params__": {"errorCode": "E000000"}}
+            return {"__params__": r}
+
+    c = OneReject({"science.data.init": SCI_MULTI,
+                   "al.science.fresh": FRESH,
+                   "al.science.donate": {"success": True}}, "254900")
+    r = cok_alliance.auto_donate(c, tier_mode="low", max_iter=10)
+    sids = [a.get("scienceId") for a in (r.get("acted") or [])]
+    check("auto: 被拒的科技没捐成", "254900" not in sids, str(sids))
+    check("auto: 被拒不影响别的科技", "254500" in sids, str(sids))
+    check("auto: 记录了被拒的科技", r.get("rejected") == 1, str(r.get("rejected")))
+    check("auto: 被拒原因写清楚",
+          any("254900" in (x.get("scienceId") or "") for x in (r.get("results") or [])
+              if not x.get("ok")), str(r.get("results")))
 
 
 def test_auto_donate_stops_at_cap():
@@ -446,6 +555,23 @@ def test_auto_donate_cd_stops():
           len([x for x in c.calls if x[0] == "al.science.donate"]) == 1)
 
 
+def test_auto_donate_respects_round_cap():
+    """一轮最多碰 MAX_TARGETS_PER_ROUND 个科技(别把共享连接跑死)。"""
+    many = {"allianceScience": [
+        {"scienceId": 250000 + i, "currentPro": 10, "needPro": 100,
+         "startTime": 0, "finishTime": 0} for i in range(40)]}
+    script = {"science.data.init": many, "al.science.fresh": FRESH,
+              "al.science.donate": {"success": True}}
+    c = SeqClient(script)
+    r = cok_alliance.auto_donate(c, tier_mode="low", max_iter=40)
+    sids = {a.get("scienceId") for a in (r.get("acted") or [])}
+    check("auto: 一轮最多碰 %d 个科技" % cok_alliance.MAX_TARGETS_PER_ROUND,
+          len(sids) <= cok_alliance.MAX_TARGETS_PER_ROUND, str(len(sids)))
+    check("auto: 剩下的下一轮继续(停止原因写清楚)",
+          "下一轮" in (r.get("stop") or "") or "上限" in (r.get("stop") or ""),
+          r.get("stop"))
+
+
 def test_auto_donate_never_resets_gold():
     """⚠ 安全底线: 自动捐献**绝不能**触发金币重置/改捐献目标。"""
     script = {
@@ -479,25 +605,90 @@ def test_auto_donate_never_resets_gold():
 
 
 def test_donate_option_fallback_only_on_E000000():
-    """换 option 编码只在 E000000(参数无效)时发生, 否则会捐错档位。"""
+    """档位编码已定死(1-based), 不再有候选值 —— 换编码会跨档位白花钱。"""
     low_opts = list(cok_alliance.DONATE_TIERS[0][2])
-    c = FakeClient({"al.science.donate": {"errorCode": "E000000"}})
+    check("donate: 每档只有一个 option 值(不再盲试候选)",
+          all(len(t[2]) == 1 for t in cok_alliance.DONATE_TIERS),
+          str([t[2] for t in cok_alliance.DONATE_TIERS]))
+    c = FakeClient({"al.science.donate": {"errorCode": "E000000"},
+                    "al.science.fresh": FRESH})
     r = cok_alliance.donate(c, 251600, "low")
-    check("donate: 参数无效才换编码(试了该档位全部候选)",
-          len(c.calls) == len(low_opts), str(len(c.calls)))
-    check("donate: 每次都是同一档位的候选",
-          [x[1]["option"] for x in c.calls] == low_opts,
-          str([x[1] for x in c.calls]))
+    d = [x for x in c.calls if x[0] == "al.science.donate"]
+    check("donate: 参数无效不换编码(只发一次, 免得跨到别的档位)",
+          len(d) == len(low_opts) == 1, str(len(d)))
+    check("donate: 用的是该档位的 option",
+          [x[1]["option"] for x in d] == low_opts,
+          str([x[1] for x in d]))
 
-    c2 = FakeClient({"al.science.donate": {"errorCode": "E100160"}})
+    c2 = FakeClient({"al.science.donate": {"errorCode": "E100160"},
+                     "al.science.fresh": FRESH})
     cok_alliance.donate(c2, 251600, "low")
     check("donate: 冷却时间不换编码(只发一次, 免得跨到别的档位)",
-          len(c2.calls) == 1, str(c2.calls))
+          len([x for x in c2.calls if x[0] == "al.science.donate"]) == 1, str(c2.calls))
 
-    c3 = FakeClient({"al.science.donate": {"errorCode": "E100126"}})
+    c3 = FakeClient({"al.science.donate": {"errorCode": "E100126"},
+                     "al.science.fresh": FRESH})
     r3 = cok_alliance.donate(c3, 251600, "low")
     check("donate: 已满标记 reachedCap",
           r3.get("reachedCap") is True and r3.get("stop"), str(r3))
+
+
+def test_donate_params_are_sfs_int():
+    """**回归锁**: 捐献的两个字段必须在线上编码成 SFS INT(0x04)。
+
+    2026-11-30 真服实证: 裸 python int 会被 `cok_sfs.encode_value()` 编成
+    BYTE(0x02)(值 <= 255 时), 服务端解析参数失败 -> 一律回 `E000000`。
+    这条曾被误判成"账号冷却/权限", 让自动捐献白跑了一个多月。
+    """
+    from cok_sfs import encode_value, SFS_INT  # noqa: E402
+
+    c = FakeClient({"al.science.donate": {"success": True},
+                    "al.science.fresh": FRESH})
+    cok_alliance.donate(c, 251600, "low")
+    d = [x for x in c.calls if x[0] == "al.science.donate"]
+    check("donate: 发过一次捐献命令", len(d) == 1, str(c.calls))
+    if not d:
+        return
+    params = d[0][1]
+    for key in ("scienceId", "option"):
+        check("donate: %s 是 TypedInt" % key,
+              getattr(params.get(key), "sfs_type", None) == SFS_INT,
+              "%s=%r" % (key, params.get(key)))
+        # 真正决定成败的是**编出来的第一个字节**(SFS 类型标签)
+        raw = encode_value(params.get(key))
+        check("donate: %s 线上类型字节是 INT(0x04), 不是 BYTE(0x02)" % key,
+              raw[:1] == b"\x04", "%s -> %s" % (key, raw.hex()))
+
+    # 面板读取的 scienceId 同样要显式 INT
+    c2 = FakeClient({"al.science.donate": {"success": True},
+                     "al.science.fresh": FRESH})
+    cok_alliance.donate(c2, 251600, "low")
+    fr = [x for x in c2.calls if x[0] == "al.science.fresh"]
+    check("fresh: 读面板的 scienceId 也是 INT(0x04)",
+          bool(fr) and encode_value(fr[0][1].get("scienceId"))[:1] == b"\x04",
+          str(fr[:1]))
+
+
+def test_auto_donate_reject_only_skips_that_science():
+    """E000000 只停**那个**科技, 别的照捐。
+
+    ⚠ 2026-11-30 之前 E000000 被误当成"账号被拒", 实际是"参数类型/结构错"
+    (option 被编成 BYTE)。现在参数类型修好了, 万一某个 scienceId 仍被拒,
+    也应该只跳过它 —— 停整轮会导致一个都捐不成(用户报的 bug 的根因之一)。
+    真要是"整轮都被拒", 由引擎层记成 failed 报出来。
+    """
+    script = {"science.data.init": SCI_MULTI,
+              "al.science.fresh": FRESH,
+              "al.science.donate": {"errorCode": "E000000"}}
+    c = FakeClient(script)
+    r = cok_alliance.auto_donate(c, tier_mode="low", max_iter=20)
+    sends = [x for x in c.calls if x[0] == "al.science.donate"]
+    check("auto: 被拒的科技都记下了",
+          len(sends) == 2, "发了 %s 条" % len(sends))
+    check("auto: 没捐成任何一次", int(r.get("accepted") or 0) == 0,
+          str(r.get("accepted")))
+    check("auto: 整轮被拒数对得上", int(r.get("rejected") or 0) == 2,
+          str(r.get("rejected")))
 
 
 def test_pick_tier():
@@ -522,6 +713,14 @@ def test_pick_tier():
     keys = [t["key"] for t in cok_alliance.available_tiers(panel)]
     check("available: 低档默认可捐, mid 被服务端关掉, high 开放",
           keys == ["low", "high"], str(keys))
+
+    # resFlag=1 = 服务端判定资源不够 -> 不能捐(文案 115163「捐献所需的资源不足」)
+    panel2 = {"tiers": [
+        {"key": "low", "available": None, "lackRes": True},
+        {"key": "mid", "available": 1, "lackRes": False},
+    ]}
+    keys2 = [t["key"] for t in cok_alliance.available_tiers(panel2)]
+    check("available: 资源不足的档位被剔除", keys2 == ["mid"], str(keys2))
 
 
 # ---------------------------------------------------------------------------
@@ -586,6 +785,8 @@ def main():
     test_auto_donate_cd_stops()
     test_auto_donate_never_resets_gold()
     test_donate_option_fallback_only_on_E000000()
+    test_donate_params_are_sfs_int()
+    test_auto_donate_reject_only_skips_that_science()
     test_pick_tier()
     test_alliance_signin()
     test_summary()

@@ -1,0 +1,40 @@
+#!/usr/bin/expect -f
+set timeout 90
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    /Users/a1234/workspace/me/cok/diag_all_ledger.py $user@$host:/tmp/diag_all_ledger.py
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== 全库账本 + 各号开关 ====='\r"
+expect -re "root@.*(#|\\$) "
+send "python3 /tmp/diag_all_ledger.py 2>&1\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== 11:35 重启原因(看是否崩溃) ====='\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --since '2026-11-25 11:30' --until '2026-11-25 11:37' --no-pager | grep -iE 'Traceback|Error|Stopped|Started|Main process|killed|signal|Deactivated' | tail -30 || echo '(无)'\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== 最近一次崩溃栈(若有) ====='\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --since '-90 min' --no-pager | grep -iE 'Traceback|Error:' | tail -20 || echo '(无)'\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

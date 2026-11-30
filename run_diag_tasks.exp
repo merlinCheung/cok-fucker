@@ -1,0 +1,41 @@
+#!/usr/bin/expect -f
+set timeout 90
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set deploy_dir "/root/cok-deploy"
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    /Users/a1234/workspace/me/cok/diag_tasks.py $user@$host:/tmp/diag_tasks.py
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== settings + 账本 ====='\r"
+expect -re "root@.*(#|\\$) "
+send "python3 /tmp/diag_tasks.py 361541086002219 2>&1\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== 近 3 分钟自动任务相关日志 ====='\r"
+expect -re "root@.*(#|\\$) "
+send "journalctl -u cok-console --since '-3 min' --no-pager | grep -iE 'mall_auto|商城|skipped|让出账号|App 在线|automation|未执行|占用' | tail -30 || echo '(无匹配)'\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== 服务状态 ====='\r"
+expect -re "root@.*(#|\\$) "
+send "systemctl is-active cok-console; systemctl show cok-console -p ActiveEnterTimestamp\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

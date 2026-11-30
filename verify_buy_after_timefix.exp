@@ -1,0 +1,24 @@
+#!/usr/bin/expect -f
+set timeout 120
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set deploy_dir "/root/cok-deploy"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 近10分钟 商城自动购买日志 ==='; journalctl -u cok-console --no-pager --since -10min | grep -E 'mall_auto|已购买|已达购买|未到购买时段' | tail -25 || echo '(无)'\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 351 今天的商城账本(应出现新的 done) ==='; python3 /tmp/diag_all_ledger.py 2>&1 | grep -E 'acct=351542128002216' | grep '2026-11-25' | head -40\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

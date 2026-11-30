@@ -19,6 +19,13 @@
  "autoQueue.status": [
   {"key": "status", "type": "INT", "auto": false}
  ],
+ "al.science.donate": [
+  {"key": "scienceId", "type": "INT", "auto": false},
+  {"key": "option", "type": "INT", "auto": false}
+ ],
+ "al.science.fresh": [
+  {"key": "scienceId", "type": "INT", "auto": false}
+ ],
  "res.tile.find": [
   {"key": "type", "type": "INT", "auto": false},
   {"key": "level", "type": "INT", "auto": false},

@@ -207,6 +207,7 @@ private fun ReadyShell(ready: ServerState.Ready, repositoryFor: RepositoryFactor
                     onSaveAutomationPolicy = vm::saveAutomationPolicy,
                     onRecheckAutomation = vm::recheckAutomation,
                     onSaveHuntPlan = vm::saveHuntPlan,
+                    onSaveShieldAutoRefresh = vm::saveShieldAutoRefresh,
                     onUseShield = vm::useShield,
                     onStartHunt = vm::startHunt,
                     onStopHunt = vm::stopHunt,

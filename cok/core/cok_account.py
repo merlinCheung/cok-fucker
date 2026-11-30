@@ -94,8 +94,16 @@ def channel_of(pkg):
 
 
 def pf_of(pkg):
-    """pf = "cn_" + 渠道段"""
-    return "cn_" + channel_of(pkg)
+    """该包实际使用的 pf 值。
+
+    大多数渠道是 "cn_" + 渠道段(nearme -> cn_nearme, ewanqf -> cn_ewanqf),
+    但**官方 cn1 包是例外**: 它自己的 LoginCommand 里 pf 就是 "cn1"
+    (2026-11-27 真机 trace 实测), 不是 "cn_cn1"。
+    """
+    chan = channel_of(pkg)
+    if chan == "cn1":
+        return "cn1"
+    return "cn_" + chan
 
 
 def xml_strings(text):
@@ -137,10 +145,14 @@ def load_account(pkg=None, host=None, port=None, zn=None, app_version=None,
     """读某个包当前的账号凭据。pkg=None 时用默认包。"""
     pkg = pkg or PKG
     chan = channel_of(pkg)
+    # ⚠ 官方 cn1 包(微博/微信登录)的 pfId **合法为空** —— 真机 LoginCommand 里
+    #    pfId 字段就是空的, 身份靠 uuid + gameUid + deviceId, pf 固定 "cn1"。
+    #    拼成 "cn1:" 会被服务端拒(E002, 2026-11-27 实测), 所以这里留空。
+    pf_id_placeholder = "" if chan == "cn1" else "%s:" % chan
     acc = {
         "packageName": pkg,
         "pf": pf_of(pkg),
-        "pfId": "%s:%s" % (chan, ""),   # 占位, 下面按 platformUid 修正
+        "pfId": pf_id_placeholder,      # 占位, 下面按 platformUid 修正
         "pfCandidates": pf_candidates(pkg),
     }
     # 1) 游戏自己写的 platformUid —— **平台身份的唯一权威来源**
@@ -248,7 +260,7 @@ def load_previous_account(pkg=None):
             acc["pfId"] = "%s:%s" % (chan, rid)
             if role.get("roleName"):
                 acc["roleName"] = role["roleName"]
-    if not acc.get("pfId"):
+    if not acc.get("pfId") and chan != "cn1":
         acc["pfId"] = "%s:" % chan
     # 设备字段跟当前号共用(同一台设备 / 同一个区服)
     if prefs.get("device_uid"):

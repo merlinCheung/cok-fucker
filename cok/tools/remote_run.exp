@@ -1,0 +1,26 @@
+#!/usr/bin/expect -f
+# 通用远端命令执行器(111.229.48.195)
+#
+# 用法:
+#   expect cok/tools/remote_run.exp "hostname; systemctl is-active cok-console"
+#
+# 命令通过 argv 传进来(Tcl 不会二次展开 $),远端再由 shell 解释,符合预期。
+set timeout 300
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+if {$argc < 1} {
+    puts "用法: expect remote_run.exp \"<远端命令>\""
+    exit 1
+}
+set cmd [lindex $argv 0]
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host $cmd
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    timeout { puts "SSH 超时"; exit 1 }
+    eof { }
+}
+expect eof

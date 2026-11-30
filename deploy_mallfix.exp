@@ -1,0 +1,50 @@
+#!/usr/bin/expect -f
+# 外科式部署: 只替换 cok_engine.py(本次商城 350173 修复)。
+# 上传 /tmp → diff 确认只差我的改动 → 备份 → 覆盖 → 语法检查 → 重启 → 验证。
+set timeout 120
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set local_dir "/Users/a1234/workspace/me/cok"
+set deploy_dir "/root/cok-deploy"
+set ts [exec date +%Y%m%d_%H%M%S]
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    $local_dir/cok/core/cok_engine.py $user@$host:/tmp/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "echo '===== DIFF cok_engine.py (应只有 350173 这一段) ====='\r"
+expect -re "root@.*(#|\\$) "
+send "diff -u $deploy_dir/cok/core/cok_engine.py /tmp/cok_engine.py | head -60 || true\r"
+expect -re "root@.*(#|\\$) "
+
+send "mkdir -p $deploy_dir/_bak_mallfix_$ts && cp $deploy_dir/cok/core/cok_engine.py $deploy_dir/_bak_mallfix_$ts/ && echo '已备份到 _bak_mallfix_$ts'\r"
+expect -re "root@.*(#|\\$) "
+
+send "cp /tmp/cok_engine.py $deploy_dir/cok/core/cok_engine.py && echo '已覆盖'\r"
+expect -re "root@.*(#|\\$) "
+
+send "cd $deploy_dir && python3 -c \"import ast; ast.parse(open('cok/core/cok_engine.py').read()); print('语法 OK')\"\r"
+expect -re "root@.*(#|\\$) "
+
+send "systemctl restart cok-console && sleep 6 && systemctl is-active cok-console\r"
+expect -re "root@.*(#|\\$) "
+send "curl -s -o /dev/null -w 'HTTP=%{http_code}\\n' http://127.0.0.1:8770/\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof
+puts "\n===MALLFIX_DEPLOY_DONE==="

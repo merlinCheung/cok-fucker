@@ -60,6 +60,7 @@ tasks.register("preparePythonSources") {
                 include "cok_sky.py"           // 天空城
                 include "cok_welfare.py"       // 福利
                 include "cok_scoremall.py"     // 积分商城
+                include "cok_mall.py"          // 统一商城(含积分商城 125)
                 include "cok_alliance.py"      // 联盟
                 include "cok_assist.py"        // 协助
                 include "cok_daily_quest.py"   // 每日任务
@@ -71,6 +72,12 @@ tasks.register("preparePythonSources") {
                 include "cok_store.py"         // 业务状态入库(配置/运行态/索引)
                 include "cok_web_shared.py"    // web 共享层(常量/别名/小工具)
                 include "cok_engine.py"        // 引擎层(Engine/EngineManager/PlatformManager)
+                include "cok_tasks.py"         // 定时任务调度层(注册表/闸门/账本)
+                // ⚠️ 2026-11-25: cok_tasks 是 cok_engine 的**硬依赖**
+                //   (cok_engine.py 里 `import cok_tasks as _tasks`, 模块级就要用),
+                //   漏打包 ⇒ 安卓端 `import cok_engine` 直接 ImportError,
+                //   整个控制台起不来(清单是显式列举的, 不会自动带上新模块)。
+                //   ⇒ 加模块时必须同时加这里; 另有 check_apk_packaging 脚本兜底。
                 include "cok_channels.py"      // 渠道档案(渠道登录的下拉框/协议解析)
                 include "cok_web.py"           // 本地控制台(安卓端被 WebView 加载)
             }

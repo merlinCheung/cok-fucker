@@ -553,6 +553,9 @@ class ConsoleViewModel(private val repo: ConsoleRepository) : ViewModel() {
         maxKills: Int,
         mix: Int = 1,
         autoStamina: Boolean = false,
+        staminaAuto: Boolean = false,
+        staminaAutoStart: Int = 100,
+        staminaAutoStop: Int = 50,
     ) = saveSetting(
         inFlightKey = "hunt-plan",
         settings = listOf(
@@ -565,8 +568,33 @@ class ConsoleViewModel(private val repo: ConsoleRepository) : ViewModel() {
             "huntMix" to mix.coerceIn(1, 4),
             // 体力不足时自动喝背包里的体力药水
             "huntAutoStamina" to autoStamina,
+            // 体力阈值自动启停: 体力 ≥ 开启线就自动开打怪, 掉到停止线以下就自动停
+            // (服务端会保证「停止线 < 开启线」, 写一边会联动另一边)
+            "huntStaminaAuto" to staminaAuto,
+            "huntStaminaAutoStart" to staminaAutoStart.coerceIn(0, 1000),
+            "huntStaminaAutoStop" to staminaAutoStop.coerceIn(0, 1000),
         ),
         successMessage = "已保存默认打怪方案",
+    )
+
+    /**
+     * 保存保护罩「快到期自动续时」的配置。
+     *
+     * 定时检查保护罩剩余时间, 低于阈值就自动用背包里的保护罩道具续上
+     * (动作与网页「开启保护罩」一样: onekeybuff.use)。
+     */
+    fun saveShieldAutoRefresh(
+        enabled: Boolean,
+        beforeMinutes: Int,
+        slot: Int = 0,
+    ) = saveSetting(
+        inFlightKey = "shield-auto-refresh",
+        settings = listOf(
+            "shieldAutoRefresh" to enabled,
+            "shieldAutoRefreshBefore" to beforeMinutes.coerceIn(0, 1440),
+            "shieldAutoRefreshSlot" to slot.coerceIn(0, 3),
+        ),
+        successMessage = "已保存保护罩自动续时设置",
     )
 
     private fun saveSetting(

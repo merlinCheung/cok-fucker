@@ -922,6 +922,21 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, _resource_bytes("cok_login.html"),
                        "text/html; charset=utf-8")
             return
+        if path in ("/neo", "/neo.html", "/neo/"):
+            # 赛博朋克未来风看板: 和经典控制台共用同一套鉴权 / /api 数据,
+            # 但页面是**自包含单文件**(内联 CSS/JS), 不引用 /webui.js、
+            # /webui.css, 所以不需要注入静态资源版本号。
+            # 鉴权与 `/` 完全一致: 未登录 -> 登录页(平台模式) / 403(单用户)。
+            if not self._auth():
+                if self.platform is not None:
+                    self._send(200, _resource_bytes("cok_login.html"),
+                               "text/html; charset=utf-8")
+                else:
+                    self._send(403, "无效 token, 请用 ?t=<token> 访问")
+                return
+            self._send(200, _resource_bytes("cok_webui_neo.html"),
+                       "text/html; charset=utf-8")
+            return
         if path in ("/", "/index.html"):
             if not self._auth():
                 if self.platform is not None:

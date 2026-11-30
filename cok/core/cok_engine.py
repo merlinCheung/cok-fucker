@@ -48,6 +48,8 @@ from cok_web_shared import bind_shared_module as _bind_shared_module
 
 _ENGINE_SHARED_FORWARD = (
     'ACCOUNT_REQUIRED',
+    'ACCOUNT_REQUIRED_EXCEPT_CN1',
+    'account_missing_fields',
     'ADB_CANDIDATES',
     'ASSIST_RES_TYPES',
     'ASSIST_SCIENCE_TYPE',
@@ -256,6 +258,13 @@ class Engine(object):
         # 仅检查 hunter.state["running"] 会留下一个建连空窗，后台轮询可能
         # 在这段时间新开连接并被服务端互踢。
         self._hunter_starting = False
+        # ★ 用户**手动**点过「停止打怪」(2026-11-25 体力阈值自动启停配套):
+        #   手动停止是**显式意图**, 自动逻辑不许把它抢回来 —— 否则用户点完停止,
+        #   下一轮巡检一看"体力还够"就又把打怪开起来, 停都停不掉。
+        #   解除方式: 用户再点一次「开始打怪」(或把自动启停开关关掉再打开)。
+        #   注意: **猎人自己**因为体力低于阈值而停, **不会**置这个标志 ——
+        #   那正是自动循环的一环, 必须能自己接上。
+        self._hunt_manual_stop = False
         # 全图扫描的**启动宽限窗口**(2026-11-22 交互修复): 扫描器是独立进程,
         # 它要先**等着拿**账号锁(timeout=120)才真正开扫, 拿到锁之前既不写
         # `meta.scanning` 也还没持锁 ⇒ `_scan_status()` 这几秒一直是 False ⇒
@@ -266,6 +275,13 @@ class Engine(object):
         # 到期后自然让位给真实信号。置 0 = 不在启动窗口。
         self._scan_starting_until = 0.0
         self.shield_state = {}
+        # ★ 保护罩「快到期自动续时」的运行态(2026-11-25):
+        #   _shield_refresh_last_at —— 上次**成功**续时的时间戳(用于最小间隔);
+        #   _shield_refresh_fail_at —— 上次**失败**的时间戳(半小时冷却);
+        #   shield_refresh_state    —— 给页面/安卓端看的说明文字与结果。
+        self._shield_refresh_last_at = 0
+        self._shield_refresh_fail_at = 0
+        self.shield_refresh_state = {}
         # 背包快照(login.init 实时拉取): {"at": 秒, "items": [原始条目]}
         # None = 还没拉过。保护罩下拉/药水数量/加速道具都从这里来,
         # 不再依赖 frida 时代的 bag-items.json(服务器上根本采不到)。
@@ -441,7 +457,7 @@ class Engine(object):
             acc = load_account()
         except Exception as e:  # noqa: BLE001
             self.account_error = "读不到设备账号: %s" % str(e)[:120]
-        missing = [k for k in ACCOUNT_REQUIRED if not acc.get(k)]
+        missing = account_missing_fields(acc)
         if not missing:
             self._apply_account_meta(acc, "设备")
             self.account_error = ""
@@ -454,7 +470,7 @@ class Engine(object):
                            or cok_client.DEFAULT_HOST)
         builtin.setdefault("port", int(getattr(self.args, "game_port", None)
                                         or cok_client.DEFAULT_PORT))
-        b_missing = [k for k in ACCOUNT_REQUIRED if not builtin.get(k)]
+        b_missing = account_missing_fields(builtin)
         if b_missing:
             self.account_error = ("设备未连接或 App 未登录(账号缺 %s); "
                                   "请插好数据线/确认无线调试, 再点一次刷新"
@@ -901,6 +917,30 @@ class Engine(object):
         # 于是 settings.get("huntAutoStamina") 恒为 None ⇒ auto_stamina 永远是 False
         # —— 用户的原始反馈「开启自动使用体力药水，但是没有使用」就是这个原因。
         "huntAutoStamina": False,
+        # ★ 体力阈值自动启停(2026-11-25 新功能):
+        #   打开后引擎会定时读体力 ——
+        #     体力 >= huntStaminaAutoStart ⇒ **自动开启**打怪(用已保存的打怪方案);
+        #     体力 <  huntStaminaAutoStop  ⇒ **自动停止**打怪(猎人线程内判定)。
+        #   两个阈值都能单独配(设 0 = 不启用那一侧)。
+        #   ⚠️ 停止阈值必须**小于**开启阈值, 否则"开了就立刻停"会变成死循环;
+        #     `_set_setting` 会在写入时自动把另一边拉回合法区间。
+        "huntStaminaAuto": False,
+        "huntStaminaAutoStart": 100,
+        "huntStaminaAutoStop": 50,
+        # ★ 保护罩「快到期自动续时」(2026-11-25):
+        #   定时检查保护罩剩余时间, 低于阈值就**自动用背包里的保护罩道具续上**
+        #   (命令与手动开罩完全一样: onekeybuff.use {type:槽位, coverOld:1})。
+        #   与「被攻击自动开罩」(autoShield) 是两回事:
+        #     * autoShield      —— 靠服务端推送触发(被攻击/被侦查), 只在**无罩**时开;
+        #     * shieldAutoRefresh —— **定时**检查, 罩快到期就续(哪怕罩还在)。
+        "shieldAutoRefresh": False,
+        # 阈值: 剩余时间(分钟)低于它就续。0/未设 = 不启用。
+        "shieldAutoRefreshBefore": 30,
+        # 用哪个槽位开罩: 0 = 跟随网页「开启保护罩」用的那个槽位;
+        # 1/2/3 = 指定槽位(onekeybuff 预设)。
+        "shieldAutoRefreshSlot": 0,
+        # 用哪个道具(保护罩规格 id): 空 = 用槽位里已经配好的道具。
+        "shieldAutoRefreshSpec": "",
         # 打怪兵种配比: 每队最多几种兵(1~4 的整数), 1 = 每队一种兵
         "huntMix": 1,
         "skyMinPower": 0,
@@ -977,6 +1017,11 @@ class Engine(object):
         ("allianceDonate", "联盟自动捐献"),
         ("allianceSignIn", "联盟自动签到"),
         ("assistAuto", "一键完成自动执行"),
+        # ★ 体力阈值自动启停(2026-11-25): 登记成一条"规则", 让它在自动化看板里
+        #   可见可查(用户能看到自己到底开没开), 而不是藏在设置项里。
+        ("huntStaminaAuto", "体力阈值自动启停"),
+        # ★ 保护罩快到期自动续时(2026-11-25): 定时检查, 罩快到期就自动用道具续上
+        ("shieldAutoRefresh", "保护罩自动续时"),
     )
 
     def _load_settings(self):
@@ -1441,7 +1486,9 @@ class Engine(object):
                 "tasks": self._scheduler_tasks(),
                 "policy": {k: self.settings.get(k) for k in (
                     "automationMaxFailures", "automationBackoffMinutes", "automationAlertLevel", "huntMinStamina",
-                    "skyMinPower", "dockMinResourceReserve")}}
+                    "skyMinPower", "dockMinResourceReserve",
+                    # ★ 体力阈值自动启停(2026-11-25): 安卓端策略页要显示/可改
+                    "huntStaminaAuto", "huntStaminaAutoStart", "huntStaminaAutoStop")}}
 
     def _task_labels(self):
         """规则键 -> 中文显示名,给看板的动作流水翻译 `rule` 键。
@@ -1576,6 +1623,19 @@ class Engine(object):
                         if "让出账号" in note:
                             self.phase = ("自动打怪占用连接"
                                           if self._hunter_active() else "已让出账号")
+                            self.last_error = None
+                        elif ("本轮跳过" in note
+                              or "账号被其他工具占用" in note
+                              or "账号正被占用" in note):
+                            # ⚠️⚠️ **2026-11-24**: 账号被占用而「本轮跳过」也是让路,
+                            #    **不是故障**。`_poll_once` 的 AccountBusy 分支已经
+                            #    特意**不写** last_error(占用不是故障), 但这里的 else
+                            #    又把它当「同步失败」焊进了 last_error ⇒ 顶灯常驻报
+                            #    「连接异常 · 账号被其他工具占用, 本轮跳过(...; web-poll)」,
+                            #    而真相只是"这一轮撞上了别人(常是本进程后台轮询线程),
+                            #    跳过即可"。⇒ 和「让出账号」一视同仁: 只改 phase, 不写
+                            #    last_error(顺手清掉上一轮残留), 占用一结束下一轮自然刷新。
+                            self.phase = "账号被占用, 已跳过本轮(稍后自动刷新)"
                             self.last_error = None
                         else:
                             self.phase = "同步失败"
@@ -2412,6 +2472,19 @@ class Engine(object):
                     # 真买到了才记 done(不变量 I5: 失败绝不标完成)。
                     self._mall_ledger_set(acct, item_key, pkey, "done",
                                           "已购买 ×%d" % int(it.get("num") or 1))
+                elif str(r.get("errorCode") or "") == "350173":
+                    # ⚠️⚠️ **2026-11-25**: 350173 = 游戏文案「已达购买次数上限」——
+                    #    这不是故障, 是"这个周期已经买满了"。粉尘商店(124)的 mall.data
+                    #    **既不下发 buyTimes 也不下发 alreadyBuyTimes**, 于是上面
+                    #    `already(0) >= limit(1)` 的预检查永远 False, 拦不住 ⇒ 每轮都去买、
+                    #    每轮都被服务端用 350173 拒掉, 而失败分支又不写账本 ⇒ 下一轮接着
+                    #    试 ⇒ 页面「自动购买全是失败: ...350173」刷个不停。
+                    #    ⇒ 和「已达上限」一视同仁: 记 satisfied(本周期不再重试、不刷屏),
+                    #    不报失败。周期键一翻(次日 08:00 限购重置)自然会再买。
+                    acted.append("商城 %s 商品 %s 已达购买上限(本周期买满)" % (
+                        mall_id, target_id))
+                    self._mall_ledger_set(acct, item_key, pkey, "satisfied",
+                                          "已达购买次数上限(350173)")
                 else:
                     # 购买失败: 不写账本 ⇒ 下一轮再试(可能已部分生效, 下一轮会
                     # 重新读 alreadyBuyTimes 决定)。
@@ -2460,7 +2533,9 @@ class Engine(object):
 
     def _today_str(self):
         """按服务器日期(北京时间)返回今天字符串，用于日/周/月去重。"""
-        lt = time.localtime(time.time() + 8 * 3600)
+        # ⚠️ 用 gmtime 不是 localtime(2026-11-25 根因): 服务器时区若是 CST,
+        #   localtime 会再叠一次 +8 ⇒ 日期整整快一截。gmtime 不受时区影响。
+        lt = time.gmtime(time.time() + 8 * 3600)
         return time.strftime("%Y-%m-%d", lt)
 
     def _game_time_reached(self, hhmm):
@@ -2480,7 +2555,12 @@ class Engine(object):
             ms = self.daemon.server_now or int(time.time() * 1000)
         except Exception:  # noqa: BLE001
             ms = int(time.time() * 1000)
-        lt = time.localtime(ms / 1000 + 8 * 3600)
+        # ⚠️⚠️ 用 gmtime 不是 localtime(2026-11-25 线上根因): 服务器时区是
+        #   Asia/Shanghai(+0800)时, localtime(epoch+8h) 会**再叠一次 +8** ⇒
+        #   引擎时钟快 8 小时 ⇒ 真实下午被当成次日凌晨 ⇒ 这个 08:00 闸门把
+        #   下午到午夜全判成"未到购买时段", 自动购买整段瘫痪。gmtime 不受服务器
+        #   时区影响, epoch+8h 恒为北京时间, UTC/CST 服务器上都对。
+        lt = time.gmtime(ms / 1000 + 8 * 3600)
         return (lt.tm_hour * 60 + lt.tm_min) >= need
 
     # ---------------- 联盟(科技/任务板/捐献/使命/商店) ----------------
@@ -2638,7 +2718,7 @@ class Engine(object):
             self.daemon.emit("assist_auto", {"note": note})
 
     def _alliance_auto_donate(self, cli):
-        """联盟自动捐献: 随机挑一个可捐档位捐下去, 进度满就停。
+        """联盟自动捐献: 轮流给**所有没攒满**的联盟科技捐。
 
         ⚠ **绝不**碰 `al.science.research`(花金币开启/重置研究)和
         `al.targetscience.set`(改捐献目标) —— 那两个会动金币/权限。
@@ -2650,14 +2730,18 @@ class Engine(object):
             self._automation_record("allianceDonate", "skipped",
                                     "联盟自动捐献未执行", reason)
             return
-        # ⚠ 已知在研科技已满就**整轮跳过**, 一个命令都不发 ——
-        #    免得反复去戳服务端(而且万一服务端把满进度当"重置"处理就麻烦了)
-        for s in ((self.alliance_state or {}).get("science") or {}).get("list") or []:
-            if s.get("researching") and s.get("full"):
-                self._automation_record(
-                    "allianceDonate", "waiting",
-                    "在研科技 %s 进度已满, 跳过(不会花金币重置)" % s.get("scienceId"))
-                return
+        # ⚠ 上一轮**一个都没捐成** => 半小时后再试, 别每分钟白烧一堆命令。
+        #    (2026-11-30: 以前这里只针对 E000000, 当时误以为"E000000 = 账号被拒";
+        #     现在 E000000 已经是"参数无效"的硬信号, 所以改成通用退避。)
+        last = self.alliance_auto or {}
+        if (last.get("at") and not last.get("cooldown")
+                and int(last.get("accepted") or 0) == 0
+                and int(last.get("rejected") or 0) > 0
+                and (time.time() - float(last.get("at") or 0)) < 1800):
+            self._automation_record(
+                "allianceDonate", "waiting",
+                "上一轮没有捐成任何一次, 30 分钟后再试")
+            return
         tier_mode = str(self.settings.get("allianceDonateTier") or "random")
         max_iter = int(self.settings.get("allianceDonateMax") or 20)
         try:
@@ -2668,24 +2752,55 @@ class Engine(object):
                                     "联盟自动捐献异常: %s" % str(e)[:80])
             return
         acted = r.get("acted") or []
+        results = r.get("results") or []
         note = r.get("stop") or ""
         if acted:
-            note = ("捐了 %d 次(%s); %s" % (
-                len(acted),
-                "、".join(a.get("tierName") or a.get("tier") for a in acted),
+            sids = []
+            for a in acted:
+                if a.get("scienceId") not in sids:
+                    sids.append(a.get("scienceId"))
+            note = ("捐了 %d 次(覆盖 %d 个科技: %s); %s" % (
+                len(acted), len(sids),
+                "、".join(str(x) for x in sids[:6]),
                 note)).strip("; ")
-        status = "success" if acted else "waiting"
-        if not acted and r.get("stop") and "失败" in str(r.get("stop")):
-            status = "failed"
+        # 报告被拒的科技(让用户看得见"到底哪个科技捐不了、为什么")
+        rejected = [x for x in results if not x.get("ok")]
+        if rejected:
+            why = []
+            for x in rejected[:3]:
+                why.append("%s %s" % (x.get("scienceId"),
+                                      x.get("reason") or x.get("errorCode") or ""))
+            note = (note + "; 被拒 %d 个(%s)" % (len(rejected), "、".join(why))).strip("; ")
+        if r.get("cooldown"):
+            status = "waiting"
+        elif acted:
+            status = "success"
+        else:
+            # ⚠ `E000000` = **参数无效**(服务端不认这个请求的结构), 不是"冷却/
+            #    账号被拒"(那是 2026-11-30 之前的误判)。既然它是"我们这头坏了"
+            #    的硬信号, 必须报失败让人看见, 不能记成 waiting 把它糊过去。
+            codes = set(str(x.get("errorCode") or "") for x in rejected)
+            if rejected and codes <= {"E000000", ""}:
+                status = "failed"
+                note = (note + "; 服务端判参数无效(E000000) —— 请求结构有问题").strip("; ")
+            else:
+                status = "failed" if (rejected or r.get("stop")) else "waiting"
         self._automation_record("allianceDonate", status, note or "暂无可捐献的档位")
         with self.lock:
             self.alliance_auto = {
                 "at": time.time(),
                 "acted": acted,
+                "results": results,
+                "skipped": r.get("skipped") or [],
                 "stop": r.get("stop") or "",
                 "done": bool(r.get("done")),
                 "capReached": bool(r.get("capReached")),
+                "cooldown": bool(r.get("cooldown")),
                 "iterations": r.get("iterations") or 0,
+                "targets": r.get("targets") or 0,
+                "targetsLeft": r.get("targetsLeft") or 0,
+                "accepted": r.get("accepted") or 0,
+                "rejected": r.get("rejected") or 0,
                 "scienceId": r.get("scienceId") or "",
                 "tier": r.get("tier") or "",
                 "progress": r.get("progress") or "",
@@ -2719,6 +2834,9 @@ class Engine(object):
             "tiers": summ.get("donateTiers") or [],
             "donateReady": summ.get("donateReady"),
             "donateReason": summ.get("donateReason"),
+            # 可捐目标(所有没攒满的科技, 在研的排最前)
+            "donateTargets": summ.get("donateTargets") or 0,
+            "donateTargetsList": summ.get("donateTargetsList") or [],
             "task": {
                 "record": task.get("record") or {},
                 "available": task.get("available") or [],
@@ -2952,6 +3070,13 @@ class Engine(object):
         # 手动刷新 = 明确要连 -> 解除一次性内存闸门, 跑一轮快照。
         self.disconnected = False
         ok, note = self._poll_once()
+        # ★ 体力阈值自动开启: 手动刷新也是一次"读到体力"的时机 —— 用户点了刷新
+        #   看到体力够了却还要再等一个轮询周期才开打怪, 体验很别扭。
+        #   同样放在 `_poll_once()` 之后(锁已释放)。
+        try:
+            self._maybe_auto_start_hunt()
+        except Exception as e:  # noqa: BLE001
+            _quiet(e, "体力阈值自动开启打怪")
         if not self.persistent:
             with self.op_lock:
                 try:
@@ -3253,6 +3378,16 @@ class Engine(object):
                     continue
                 if ok:
                     self._advance_schedule(now, want_watch, due)
+                    # ★ 体力阈值自动开启(2026-11-25 新功能)。
+                    #   必须放在 `_poll_once()` **返回之后**: 那时 op_lock /
+                    #   账号锁都已释放, 自动开启的后台线程才能顺利过闸;
+                    #   放在轮询内部 ⇒ 后台线程排队等锁 ⇒ 20 秒超时 ⇒
+                    #   "点了没反应"的老毛病又回来了。
+                    #   轮询成功 = 体力是这一轮刚读到的(不是缓存)。
+                    try:
+                        self._maybe_auto_start_hunt()
+                    except Exception as e:  # noqa: BLE001
+                        _quiet(e, "体力阈值自动开启打怪")
             except Exception as e:  # noqa: BLE001
                 with self.lock:
                     self.connected = False
@@ -3337,21 +3472,29 @@ class Engine(object):
                 # 两边互踢, 扫描永远卡在第一个请求上。
                 if self._scan_holds_account():
                     return
+                # ⚠️⚠️ **2026-11-25 线上根因**: 这里原来是"ping 失败就**立刻原地重连**"。
+                #    它绕过了主循环被踢后的退避(_handle_kick/backoff) —— 一旦这个号的
+                #    连接因为"同账号只允许一个连接"被反复踢(实测 COK2223 每 24 秒一次),
+                #    这里就每 20 秒无退避重建一条, 连上又被踢 → churn。整整一轮轮询都耗在
+                #    push-watch 的重连空转里, 排在后段的福利/港口/天空/积分**永远轮不到**
+                #    (服务器实测: welfare/dock 事件 10 分钟 0 条)。
+                #    ⇒ 改为: 失败就**只丢连接、退出 push-watch**, 把重连交回主循环 ——
+                #    主循环会走 `连接被服务端关闭` → `_handle_kick` 的退避策略, 不再 churn,
+                #    一轮轮询得以走完整、日常任务才跑得到。
+                #    ⚠️ **不在这里强压退避**(2026-11-25 复盘): push-watch 只是心跳旁路,
+                #    一次 ping 失败就压 10 分钟退避会把"churn 空转"换成"长时间静默",
+                #    福利/港口照样轮不到。退避该不该上, 交给主循环 `_poll_once` 按它
+                #    读到的真实结果决定 —— 该退避时它自己会退避, 不该退就下一跳正常重连。
                 try:
                     with self.op_lock:
                         if self.daemon.client:
                             self.daemon.client.close()
                         self.daemon.client = None
-                        # 立刻重连: 等下一轮轮询要 5 分钟, 期间收不到推送(自动开罩等于瞎了)。
-                        # 重连失败(比如账号被 App 抢走)就留给下一轮轮询处理。
-                        try:
-                            self.daemon.connect()
-                        except Exception as e:  # noqa: BLE001
-                            self.daemon.emit("shield_watch_error", {
-                                "note": "重连失败: %s" % str(e)[:120],
-                            })
                 except Exception:  # noqa: BLE001
                     pass
+                with self.lock:
+                    self.connected = False
+                return
 
     # ---------- API ----------
     def snapshot(self, lean=False):
@@ -3435,6 +3578,8 @@ class Engine(object):
                     # 自动开罩的推送监听心跳(证明它确实在跑)
                     "watch_ticks": self.shield_watch_ticks,
                     "watch_interval": self.shield_watch_interval,
+                    # ★ 保护罩「快到期自动续时」的可观测状态(2026-11-25)
+                    "auto_refresh": self._shield_refresh_state(),
                 },
                 "autoSign": bool(self.settings.get("autoSign", False)),
                 "autoPoll": bool(self.settings.get("autoPoll", True)),
@@ -4133,6 +4278,262 @@ class Engine(object):
         return {"ok": str(spec_id) in got, "slot": slot, "itemIds": got,
                 "errorCode": p.get("errorCode")}
 
+    # ---------------- 保护罩「快到期自动续时」 ----------------
+    def _shield_refresh_config(self):
+        """归一后的自动续时配置: (开关, 阈值秒, 槽位, 规格 id)。
+
+        * 阈值单位是**分钟**(用户填的是"还剩多少分钟就续"), 内部换成秒。
+        * 槽位 0 = 跟随网页「开启保护罩」用的那个槽位(用户改槽位, 这里跟着变)。
+        * 规格为空 = 用槽位里已经配好的道具(不改动用户的一键 buff 预设)。
+        """
+        on = bool(self.settings.get("shieldAutoRefresh"))
+        try:
+            before = int(self.settings.get("shieldAutoRefreshBefore") or 0)
+        except (TypeError, ValueError):
+            before = 0
+        before = max(0, min(1440, before)) * 60
+        try:
+            slot = int(self.settings.get("shieldAutoRefreshSlot") or 0)
+        except (TypeError, ValueError):
+            slot = 0
+        slot = max(0, min(3, slot))
+        spec = str(self.settings.get("shieldAutoRefreshSpec") or "").strip()
+        return on, before, slot, spec
+
+    def _shield_refresh_state(self):
+        """自动续时的可观测状态(给页面/安卓端显示)。"""
+        on, before, slot, spec = self._shield_refresh_config()
+        now_ms = self._server_now_ms()
+        end = int(getattr(self.daemon, "shield_end_ms", 0) or 0)
+        left = max(0, end - now_ms) if end else 0
+        with self.lock:
+            st = dict(getattr(self, "shield_refresh_state", None) or {})
+        st.update({
+            "enabled": on,
+            "before_seconds": before,
+            "before_minutes": before // 60,
+            "slot": slot,
+            "spec": spec,
+            "shield_end_ms": end,
+            "left_seconds": int(left / 1000),
+            "last_at": int(st.get("last_at") or 0),
+            "last_note": str(st.get("last_note") or ""),
+            "last_result": str(st.get("last_result") or ""),
+        })
+        return st
+
+    def _query_shield_end(self, cli):
+        """问游戏服当前保护罩的到期时间(ms)。返回 `(ok, end_ms)`。
+
+        * `ok=True`  —— 查询成功; `end_ms=0` 表示**确实没有罩**(不是查询失败)。
+        * `ok=False` —— 查询失败(连不上/异常), 调用方要自己决定退路。
+
+        ⚠️ 必须区分"没有罩"和"查失败": 两者都用 0 表示的话, 查失败时会被
+        当成"罩没了"→ 白续一次(烧道具); 反过来"没有罩"被当成查失败时,
+        会拿缓存里的旧值当真 → 该续的不续。
+        """
+        try:
+            r = cli.call("show.status.item")
+        except Exception:  # noqa: BLE001
+            return False, 0
+        p = r.get("__params__") or {}
+        for it in (p.get("statusItems") or []):
+            if not isinstance(it, dict):
+                continue
+            if int(it.get("type2") or 0) != 1:
+                continue
+            e = int(it.get("endTime") or 0)
+            # 9223372036854775807 (Long.MAX) = "永久/未过期", 要排除
+            if e and e < (1 << 62):
+                return True, e
+        return True, 0
+
+    def _read_shield_end_ms(self, cli):
+        """直接问游戏服当前保护罩的到期时间(ms)。0 = 没有罩 **或** 查失败。
+
+        ⚠️ 不能用 `self.daemon.shield_end_ms`: 那是**缓存**, 读失败/无罩时不会
+        清零(见 `Daemon.refresh_shield_state`), 拿它复核会把"没续上"误判成
+        "续上了"。所以这里自己发一条 `show.status.item` 拿权威值。
+        (需要区分"没有罩"和"查失败"请用 `_query_shield_end`。)
+        """
+        return self._query_shield_end(cli)[1]
+
+    def _shield_refresh_tick(self, client=None):
+        """定时检查保护罩剩余时间 —— 低于阈值就**自动用道具续上**。
+
+        动作与网页「开启保护罩」按钮**完全一样**:
+            onekeybuff.use {type: 槽位, coverOld: 1}
+        (槽位里没配道具要先 `onekeybuff.save` 写进去, 否则服务端**静默不生效**。)
+
+        三道保险(都是为了不白烧道具):
+          1. **全局闸门**: 暂停全部自动化 / 仅提醒模式 ⇒ 不续。
+          2. **最小间隔**: 距上次成功续���至少要过"道具时长" —— 否则用户把阈值配得
+             比道具时长还大时, 会出现"续完还是低于阈值 → 再续"的烧道具循环。
+          3. **失败冷却**: 槽位里没道具(服务端不报错)时, 半小时内不再重试。
+        """
+        cli = client or self.daemon.client
+        if cli is None:
+            return
+        on, before, slot_cfg, spec = self._shield_refresh_config()
+        if not on or before <= 0:
+            return
+        allowed, reason = self._automation_allowed("shieldAutoRefresh")
+        if not allowed:
+            self._automation_record("shieldAutoRefresh", "skipped",
+                                    "保护罩自动续时未执行", reason)
+            return
+        now_ms = self._server_now_ms()
+        # ── 失败冷却 ─────────────────────────────────────────────
+        # ⚠️ 放在**读游戏服之前**: 冷却期内就是"别碰", 连一次只读查询都别发
+        #    (否则每轮多一条 show.status.item, 白连)。
+        fail_at = int(getattr(self, "_shield_refresh_fail_at", 0) or 0)
+        if fail_at and (time.time() - fail_at) < 1800:
+            with self.lock:
+                self.shield_refresh_state = {
+                    "last_at": fail_at,
+                    "last_note": "上次续时失败, 30 分钟内不再重试",
+                    "last_result": "failed",
+                }
+            return
+        # 当前罩的到期时间 —— **以游戏服直查为准**(`show.status.item`)。
+        # ⚠️ 不能只信 `daemon.shield_end_ms` 缓存, 两个原因:
+        #    1) 缓存读失败时**不会清零**(见 Daemon.refresh_shield_state);
+        #    2) 用户在手机上自己开罩时, 缓存要靠服务端推送才更新, 而推送监听
+        #       经常连不上(线上日志里满是 "推送监听失败: 连接被服务端关闭")。
+        #    ⇒ 缓存可能停在"旧罩还剩 10 分钟", 而实际用户刚开了 24 小时的新罩
+        #      ⇒ 会误判成"快到期"去续时, 白烧一个道具, 还会用短道具把长罩覆盖。
+        #    只有查询**失败**(连不上游戏服)时才退回缓存 —— 宁可信息不准也别乱续。
+        q_ok, end = self._query_shield_end(cli)
+        if not q_ok:
+            end = int(getattr(self.daemon, "shield_end_ms", 0) or 0)
+        left_ms = (end - now_ms) if end else 0
+        # 还没到阈值 ⇒ 不动(这就是"定时检查"的全部意义)
+        if left_ms >= before * 1000:
+            with self.lock:
+                self.shield_refresh_state = {
+                    "last_at": int(getattr(self, "_shield_refresh_last_at", 0) or 0),
+                    "last_note": ("罩还剩 %.1f 小时, 未到阈值(%.0f 分钟)"
+                                  % (max(0, left_ms) / 3600000.0, before // 60)),
+                    "last_result": "waiting",
+                }
+            return
+        # ── 槽位 / 道具 ──────────────────────────────────────────
+        slot = slot_cfg
+        if not slot:
+            try:
+                slot = int(getattr(self.daemon.args, "shield_slot", 1) or 1)
+            except Exception:  # noqa: BLE001
+                slot = 1
+        slot = max(1, min(3, slot))
+        specs = self._shield_specs()
+        item_seconds = 0
+        if spec:
+            sp = specs.get(spec) or {}
+            item_seconds = int(sp.get("seconds") or 0)
+            sr = self._shield_set_slot(slot, spec)
+            if not sr.get("ok"):
+                self._shield_refresh_fail("槽位 %d 写道具 %s 失败" % (slot, spec))
+                return
+        else:
+            # 槽位里已配的道具 —— 取它的时长(拿不到就按 0, 不做最小间隔限制)
+            try:
+                st_slots = self._shield_slots()
+            except Exception:  # noqa: BLE001
+                st_slots = {}
+            for s in (st_slots.get("slots") or []):
+                if int(s.get("type") or 0) != slot:
+                    continue
+                for it in (s.get("items") or []):
+                    item_seconds = max(item_seconds, int(it.get("seconds") or 0))
+        # ── 最小间隔(防"续完还是低于阈值"的烧道具循环) ─────────────
+        last_at = int(getattr(self, "_shield_refresh_last_at", 0) or 0)
+        if last_at and item_seconds > 0:
+            elapsed = time.time() - last_at
+            if elapsed < item_seconds:
+                with self.lock:
+                    self.shield_refresh_state = {
+                        "last_at": last_at,
+                        "last_note": ("距上次续时才过 %.0f 分钟(道具时长 %.0f 分钟), "
+                                      "暂不重复续" % (elapsed / 60.0, item_seconds / 60.0)),
+                        "last_result": "waiting",
+                    }
+                return
+        # ── 续了必须**更长**才划算 ────────────────────────────────
+        # 道具时长比当前剩余还短时, 续完反而把罩**缩短**了(白烧一个道具还吃亏)。
+        # 这条挡掉"阈值配得比道具时长还大"时的反复续时循环。
+        if item_seconds > 0 and left_ms > item_seconds * 1000:
+            with self.lock:
+                self.shield_refresh_state = {
+                    "last_at": last_at,
+                    "last_note": ("道具时长(%.0f 分钟)比当前剩余(%.0f 分钟)还短, "
+                                  "续了反而更短, 已跳过 —— 把阈值调小或换更长的道具"
+                                  % (item_seconds / 60.0, max(0, left_ms) / 60000.0)),
+                    "last_result": "waiting",
+                }
+            return
+        # ── 真的开一次 ──────────────────────────────────────────
+        old_end = int(end or 0)
+        params = {"type": slot, "coverOld": 1}
+        try:
+            r = cli.call("onekeybuff.use", params)
+        except Exception as e:  # noqa: BLE001
+            self._shield_refresh_fail("开罩请求异常: %s" % str(e)[:100])
+            return
+        p = r.get("__params__") or {}
+        new_end = int(p.get("shieldEndTime") or 0)
+        if not new_end:
+            # 服务端可能**静默不生效**(槽位里没有可用道具)⇒ 向游戏服复核一次。
+            # ⚠️ 必须问游戏服, 不能信缓存(缓存不会清零, 会把"没续上"当成"续上了")。
+            new_end = self._read_shield_end_ms(cli)
+        if p.get("errorCode"):
+            self._shield_refresh_fail("开罩被拒: %s" % p.get("errorCode"))
+            return
+        if not new_end or new_end <= old_end:
+            # 续时必须让到期时间**变长**; 没变长 = 没续上。
+            self._shield_refresh_fail("开罩没生效(槽位 %d 里没有可用的保护罩道具, "
+                                      "或者续完并没有更久)"
+                                      % slot)
+            return
+        self.daemon.shield_end_ms = new_end
+        with self.lock:
+            self._shield_refresh_last_at = int(time.time())
+            self.shield_refresh_state = {
+                "last_at": int(time.time()),
+                "last_note": ("已自动续时: 槽位 %d%s, 到期 %s"
+                              % (slot,
+                                 ("(%s)" % spec) if spec else "",
+                                 time.strftime("%m-%d %H:%M",
+                                               time.localtime(new_end / 1000)))),
+                "last_result": "success",
+            }
+        self._automation_record("shieldAutoRefresh", "success",
+                                "保护罩已自动续时",
+                                "槽位 %d, 到期 %s" % (slot, new_end))
+        try:
+            self.daemon.emit("shield_auto_refresh", {
+                "ok": True, "slot": slot, "spec": spec,
+                "shieldEndTime": new_end,
+                "note": "保护罩快到期, 已自动用道具续上",
+            })
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _shield_refresh_fail(self, why):
+        """自动续时失败: 记失败 + 进冷却(半小时内不重试, 别每轮都白烧一次)。"""
+        with self.lock:
+            self._shield_refresh_fail_at = int(time.time())
+            self.shield_refresh_state = {
+                "last_at": int(time.time()),
+                "last_note": str(why),
+                "last_result": "failed",
+            }
+        self._automation_record("shieldAutoRefresh", "failed", "保护罩自动续时失败",
+                                str(why))
+        try:
+            self.daemon.emit("shield_auto_refresh", {"ok": False, "note": str(why)})
+        except Exception:  # noqa: BLE001
+            pass
+
     def _refresh_bag_snapshot(self, timeout=60.0):
         """拉一次实时背包(login.init), 存进内存快照并落盘。返回 (ok, info)。
 
@@ -4676,6 +5077,133 @@ class Engine(object):
             plan["why"] = why
         return plan
 
+    # ---------------- 体力阈值自动启停 ----------------
+    def _hunt_auto_threshold(self):
+        """归一后的体力阈值: 返回 (总开关, 开启阈值, 停止阈值)。
+
+        * 总开关没开 ⇒ (False, 0, 0), 整个功能不参与任何判断。
+        * 开启阈值 = 0 ⇒ 不自动开(只保留"自动停")。
+        * 停止阈值 = 0 ⇒ 不自动停(只保留"自动开")。
+        * **停止阈值必须小于开启阈值**: 否则体力刚够开启阈值就被判"低于停止
+          阈值"⇒ 开了立刻停 ⇒ 下一轮又开 ⇒ 死循环(每轮都要建连, 白烧流量)。
+          这里直接把停止阈值压到 开启阈值-1, 保证不会自激。
+        """
+        if not bool(self.settings.get("huntStaminaAuto")):
+            return False, 0, 0
+        try:
+            start = max(0, int(self.settings.get("huntStaminaAutoStart") or 0))
+        except (TypeError, ValueError):
+            start = 0
+        try:
+            stop = max(0, int(self.settings.get("huntStaminaAutoStop") or 0))
+        except (TypeError, ValueError):
+            stop = 0
+        if start > 0 and stop > 0 and stop >= start:
+            stop = max(0, start - 1)
+        return True, start, stop
+
+    def _hunt_auto_stop_threshold(self, min_stamina=None):
+        """当前生效的「体力自动停止阈值」。0 = 不自动停止。
+
+        给 `AutoHunter` 当实时回调用(用户中途改阈值, 下一轮就生效)。
+        阈值不会低于安全下限(`huntMinStamina` / 单次出征消耗 9 点)——
+        低于那条线的阈值永远够不到, 只会让猎人无限期"等体力恢复"。
+        """
+        enabled, _start, stop = self._hunt_auto_threshold()
+        if not enabled or stop <= 0:
+            return 0
+        if min_stamina is None:
+            try:
+                min_stamina = int(self.settings.get("huntMinStamina") or 0)
+            except (TypeError, ValueError):
+                min_stamina = 0
+        try:
+            floor = max(int(min_stamina or 0), int(cok_hunt.STAMINA_COST))
+        except (TypeError, ValueError):
+            floor = int(cok_hunt.STAMINA_COST)
+        return max(stop, floor)
+
+    def _auto_hunt_body(self):
+        """自动开启打怪时用的参数 —— **复用已保存的默认打怪方案**。
+
+        网页「开始打怪」按钮发的是 {level,num,squads,maxKills,mix,autoStamina},
+        自动开启必须发同一组参数, 否则"自动"和"手动"会跑出两套配置。
+        对应网页端的 inpLvLow / inpPerType / inpSquads / inpHuntMax /
+        inpHuntMix / chkHuntAutoStamina(=settings 里的同名键)。
+        """
+        s = self.settings or {}
+
+        def _i(key, dflt, lo=0, hi=10 ** 9):
+            try:
+                v = int(s.get(key))
+            except (TypeError, ValueError):
+                v = dflt
+            return max(lo, min(hi, v if v is not None else dflt))
+
+        return {
+            "level": _i("lvLow", 1, 1, 30),
+            "num": _i("perType", 50, 1),
+            "squads": _i("squads", 4, 1, 8),
+            "maxKills": _i("huntMax", 0, 0),
+            "mix": _i("huntMix", 1, 1, 4),
+            "autoStamina": bool(s.get("huntAutoStamina")),
+        }
+
+    def _maybe_auto_start_hunt(self):
+        """体力达标 ⇒ 自动开启打怪。
+
+        调度层调用(轮询成功之后), **不持任何锁** —— 必须在 `_poll_once()`
+        返回之后调用: 那时 op_lock / 账号锁都已经释放, 否则自动开启的后台线程
+        会卡在闸门上(20 秒超时 ⇒ "点了没反应"的老毛病)。
+
+        为什么只能在这一层判"要不要开":
+          * 猎人运行期**独占账号连接**, 引擎的轮询整轮跳过 ⇒ 引擎读不到体力;
+          * 所以"体力够不够开"只能在**没有猎人**的时候判 —— 正好就是这一层。
+          * 而"体力够不够停"只有猎人自己知道 ⇒ 那一半放在 `AutoHunter` 里。
+
+        返回 True = 这次真的发起了自动开启。
+        """
+        enabled, start, _stop = self._hunt_auto_threshold()
+        if not enabled or start <= 0:
+            return False
+        # ⚠️ 自动开启打怪是**写操作**(真消耗士兵和体力) ⇒ 必须受全局闸门约束:
+        #   "暂停全部自动化" / "仅提醒模式"下不许自己开打怪。
+        #   (以前所有自动规则都走 `_automation_allowed`, 这里同样不能漏。)
+        if self.settings.get("automationPaused"):
+            return False
+        if self.settings.get("automationMode") == "notify":
+            return False
+        try:
+            if self._hunter_active():
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        with self.lock:
+            if getattr(self, "_hunter_starting", False):
+                return False
+            # ★ 用户手动点过「停止打怪」⇒ 不许自动逻辑把它抢回来
+            #   (手动停止是显式意图; 自动循环只在"没人管"的时候自己接上)
+            if getattr(self, "_hunt_manual_stop", False):
+                return False
+            stamina = (self.hunt or {}).get("stamina")
+        if stamina is None:
+            return False
+        try:
+            stamina = int(stamina)
+        except (TypeError, ValueError):
+            return False
+        if stamina < start:
+            return False
+        body = self._auto_hunt_body()
+        print("[hunt] 体力 %d >= 自动开启阈值 %d, 自动开启打怪(%s)"
+              % (stamina, start, body), flush=True)
+        try:
+            self._hunter_start(body)
+        except Exception as e:  # noqa: BLE001
+            _quiet(e, "自动开启打怪")
+            return False
+        return True
+
     def _hunter_start(self, body):
         """开启自动打怪(网页/安卓入口): 后台线程做，立刻返回"已受理"。
 
@@ -4704,6 +5232,11 @@ class Engine(object):
                 stage = getattr(self, "_hunter_stage", "") or "准备中"
             return {"ok": True, "starting": True, "stage": stage,
                     "note": "打怪正在启动中(%s)，请稍候" % stage}
+        # ★ 用户手动「开始打怪」⇒ 解除"手动停止"的抑制:
+        #   之前用户点过停止时, 自动逻辑不会把它抢回来; 现在用户自己又开了,
+        #   说明他要重新进入自动循环 ⇒ 抑制解除。
+        with self.lock:
+            self._hunt_manual_stop = False
         self._set_hunter_starting(True)
         with self.lock:
             self._hunter_starting_at = time.time()
@@ -5263,6 +5796,11 @@ class Engine(object):
                                      # 账号 id: 体力不足时会拉一次背包(login.init)
                                      # 找药水的道具实例 uuid, 并落盘缓存
                                      uid=self.account_key,
+                                     # ★ 体力阈值自动停止: 体力掉到阈值以下就自己停。
+                                     #   阈值走**实时回调**(用户在打怪途中改设置也生效),
+                                     #   启动时的快照只作兜底。
+                                     stop_stamina=self._hunt_auto_stop_threshold(min_stamina),
+                                     stop_stamina_fn=self._hunt_auto_stop_threshold,
                                      # 连接被服务端踢掉时自己重连(多半是同账号双连接)
                                      on_reconnect=self._hunter_reconnect,
                                      # 港口定时检查**搭打怪的顺风车**:
@@ -5381,6 +5919,8 @@ class Engine(object):
             hunting = bool(st.get("running"))
         if starting and not hunting:
             with self.lock:
+                # ★ 用户手动取消启动 ⇒ 也不许自动逻辑马上又把它开起来
+                self._hunt_manual_stop = True
                 self._hunter_cancel_note = "打怪已被停止(启动还没完成)"
                 self.hunter_client = None
                 # ⚠️ 2026-11-22 (RC-25): 用户主动停止 ⇒ 顺手把**上一轮**
@@ -5446,6 +5986,7 @@ class Engine(object):
             starting = bool(getattr(self, "_hunter_starting", False))
             stage = getattr(self, "_hunter_stage", "") or ""
             started_at = getattr(self, "_hunter_starting_at", 0) or 0
+            manual_stop = bool(getattr(self, "_hunt_manual_stop", False))
         if not hunter:
             base = {"running": False, "note": "未开启"}
         elif isinstance(hunter, dict):
@@ -5458,6 +5999,8 @@ class Engine(object):
             base["starting"] = True
             base["stage"] = stage or "准备中"
             base["starting_for"] = int(time.time() - started_at) if started_at else 0
+        # ★ 用户手动点过「停止打怪」⇒ 页面要告诉用户"自动开启已被你手动停掉了"
+        base["manual_stop"] = manual_stop
         return base
 
     def _overview_summary(self):
@@ -6094,10 +6637,38 @@ class Engine(object):
                 val = max(0, int(val))
             except (TypeError, ValueError):
                 return {"ok": False, "error": "该策略需要有效的数字"}
+        if key in ("huntStaminaAutoStart", "huntStaminaAutoStop"):
+            # 体力阈值: 0 = 那一侧不启用; 上限 = 体力上限(1000)。
+            try:
+                val = max(0, min(int(cok_hunt.STAMINA_MAX), int(val)))
+            except (TypeError, ValueError):
+                return {"ok": False,
+                        "error": "体力阈值需要 0~%d 的整数" % int(cok_hunt.STAMINA_MAX)}
         if key == "huntAutoStamina":
             # 开关必须落成真正的 bool —— 传字符串 "false"/数字 0 时若原样存,
             # 读的一侧 `bool("false")` 会是 True, 正好反了。
             val = str(val).strip().lower() in ("1", "true", "yes", "on")
+        elif key == "huntStaminaAuto":
+            # 同上: 体力阈值自动启停的总开关也必须落成真正的 bool。
+            val = str(val).strip().lower() in ("1", "true", "yes", "on")
+        elif key == "shieldAutoRefresh":
+            # 保护罩自动续时总开关: 同样必须落成真正的 bool。
+            val = str(val).strip().lower() in ("1", "true", "yes", "on")
+        elif key == "shieldAutoRefreshBefore":
+            # 阈值: 剩余多少**分钟**就自动续。0 = 不启用那一侧。
+            try:
+                val = max(0, min(1440, int(val)))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "续时阈值需要 0~1440 的整数(分钟)"}
+        elif key == "shieldAutoRefreshSlot":
+            # 槽位: 0 = 跟随网页开罩用的槽位; 1/2/3 = 指定一键 buff 预设。
+            try:
+                val = max(0, min(3, int(val)))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "槽位需要 0~3 的整数(0=跟随网页开罩槽位)"}
+        elif key == "shieldAutoRefreshSpec":
+            # 保护罩道具(规格 id): 空 = 用槽位里已配好的道具。
+            val = str(val or "").strip()
         elif key == "huntMix":
             # 网页/安卓的兵种覆盖面板写的是**每队几种兵**(1~4 的整数),
             # 不是 {"T4": n} 这种映射 —— 别乱猜, 按整数收。
@@ -6120,6 +6691,29 @@ class Engine(object):
             val = lo if key == "lvLow" else hi
         else:
             self.settings[key] = val
+        # ★ 体力阈值互斥调整(2026-11-25): **停止阈值必须小于开启阈值**。
+        #   否则会出现"体力刚够开启阈值 ⇒ 开打 ⇒ 同一秒被判低于停止阈值 ⇒
+        #   立刻停 ⇒ 下一轮又开"的死循环(每轮都要建连, 白烧流量还互相踢)。
+        #   写哪一个就把另一边拉回合法区间, 并在返回值里告诉前端同步输入框。
+        _adjusted = {}
+        if key in ("huntStaminaAutoStart", "huntStaminaAutoStop"):
+            try:
+                cur_start = max(0, int(self.settings.get("huntStaminaAutoStart") or 0))
+            except (TypeError, ValueError):
+                cur_start = 0
+            try:
+                cur_stop = max(0, int(self.settings.get("huntStaminaAutoStop") or 0))
+            except (TypeError, ValueError):
+                cur_stop = 0
+            if key == "huntStaminaAutoStart":
+                if cur_stop > 0 and cur_stop >= cur_start:
+                    cur_stop = max(0, cur_start - 1)
+                    self.settings["huntStaminaAutoStop"] = cur_stop
+                    _adjusted["huntStaminaAutoStop"] = cur_stop
+            elif cur_start > 0 and cur_start <= cur_stop:
+                cur_start = min(int(cok_hunt.STAMINA_MAX), cur_stop + 1)
+                self.settings["huntStaminaAutoStart"] = cur_start
+                _adjusted["huntStaminaAutoStart"] = cur_start
         self._save_settings()
         with self.lock:
             if key == "autoShield":
@@ -6129,13 +6723,26 @@ class Engine(object):
                 # 按需短连接模式下轮完就断开 → 永远收不到被攻击 → 自动开罩形同虚设。
                 # 所以开启自动开罩时自动切到**常驻连接**。
                 self.persistent = bool(val) or self.persistent_arg
+            if key == "huntStaminaAuto" and val:
+                # 用户把「体力阈值自动启停」打开 ⇒ 解除"手动停止"的抑制。
+                # (之前手动点过停止 ⇒ 自动逻辑不抢; 现在用户自己开了开关,
+                #  说明他要的就是自动循环。)
+                self._hunt_manual_stop = False
         if key == "hookURL" and val:
             self.daemon.alert.url = str(val)
         elif key == "hookType" and val:
             self.daemon.alert.kind = str(val)
         return {"ok": True, "key": key, "value": val,
                 "settings": {"lvLow": self.settings.get("lvLow"),
-                             "lvHigh": self.settings.get("lvHigh")}}
+                             "lvHigh": self.settings.get("lvHigh"),
+                             "huntStaminaAutoStart": self.settings.get("huntStaminaAutoStart"),
+                             "huntStaminaAutoStop": self.settings.get("huntStaminaAutoStop")},
+                # 有被联动的另一个阈值时告诉前端(输入框要跟着改)
+                **({"adjusted": _adjusted} if _adjusted else {}),
+                **({"note": ("体力阈值已联动调整: 停止阈值必须小于开启阈值(%s)"
+                             % ", ".join("%s=%s" % (k, v)
+                                         for k, v in sorted(_adjusted.items())))}
+                   if _adjusted else {})}
 
     def _set_task_config(self, body):
         """运维定时任务:停用/启用 + 覆盖间隔(纯本地, 不碰游戏服, 不进操作锁)。
@@ -6734,20 +7341,23 @@ class Engine(object):
                     r = cok_alliance.help_all(cli)
                 elif sub == "donate":
                     sid = body.get("scienceId")
-                    if not sid:
-                        summ = (self.alliance_state or {}).get("science") or {}
-                        sid = summ.get("researching") or ""
-                    # 前置条件自己先判一遍: 在研科技已攒满进度时,
-                    # 服务端只会回 E000000(操作无效), 不如直接说清楚原因。
-                    reason = ""
                     sci = (self.alliance_state or {}).get("science") or {}
+                    if not sid:
+                        # ⚠ 2026-11-26: 不再只认"在研"那一个科技 ——
+                        #   科技树里每个科技都有独立进度条, 按优先级挑一个没攒满的。
+                        targets = cok_alliance.donate_targets(sci)
+                        sid = (targets[0].get("scienceId") if targets else "") or ""
+                    # 前置条件自己先判一遍: 目标科技已攒满进度时,
+                    # 服务端只会回 E100126(该科技已进入可研究状态),
+                    # 不如直接说清楚原因。
+                    reason = ""
                     for s in (sci.get("list") or []):
                         if str(s.get("scienceId")) == str(sid):
                             if s.get("full"):
                                 reason = "该科技进度已攒满(已是可研究状态), 无法继续捐献"
                             break
                     if not sid:
-                        reason = "当前没有正在研究的联盟科技"
+                        reason = "当前没有可捐献的联盟科技(都已攒满进度)"
                     if reason:
                         return {"ok": False, "error": reason,
                                 "errorText": reason,
@@ -6771,19 +7381,7 @@ class Engine(object):
                                 "view": self._alliance_view()}
                     r = cok_alliance.claim_sign_in(cli)
                 elif sub == "donate-auto":
-                    # 手动跑一次"随机档位 + 捐到满"的自动流程
-                    # 前置检查: 在研科技已满就别发命令了(服务端只会回笼统的
-                    # E000000, 不如直接说清楚原因)
-                    sci_now = (self.alliance_state or {}).get("science") or {}
-                    for s in (sci_now.get("list") or []):
-                        if s.get("researching") and s.get("full"):
-                            return {"ok": False,
-                                    "error": "该科技进度已攒满(已是可研究状态), 无法继续捐献",
-                                    "errorText": "该科技进度已攒满(已是可研究状态), 无法继续捐献",
-                                    "result": {"acted": [], "done": True,
-                                               "capReached": True,
-                                               "stop": "该科技进度已满(达到本次捐献上限)"},
-                                    "view": self._alliance_view()}
+                    # 手动跑一轮"自动捐献": 轮流给所有未满的联盟科技捐
                     r = cok_alliance.auto_donate(
                         cli,
                         tier_mode=str(body.get("tier")
@@ -6795,6 +7393,12 @@ class Engine(object):
                          "errorCode": None,
                          "error": r.get("stop") or "",
                          "acted": r.get("acted") or [],
+                         "results": r.get("results") or [],
+                         "skipped": r.get("skipped") or [],
+                         "targets": r.get("targets") or 0,
+                         "accepted": r.get("accepted") or 0,
+                         "rejected": r.get("rejected") or 0,
+                         "cooldown": bool(r.get("cooldown")),
                          "done": r.get("done"),
                          "capReached": r.get("capReached")}
                 else:
@@ -7252,7 +7856,7 @@ class Engine(object):
             except Exception:  # noqa: BLE001
                 pass
             for tag, acc in cands:
-                missing = [k for k in ACCOUNT_REQUIRED if not acc.get(k)]
+                missing = account_missing_fields(acc)
                 if missing:
                     skipped.append("%s[%s]: 账号不完整(缺 %s)"
                                    % (pkg, tag, ",".join(missing)))
@@ -7611,7 +8215,7 @@ class Engine(object):
             # 入库前先看凭据齐不齐: 缺字段的号切过去时只会报
             # "凭据不完整(缺 xxx)" —— 那时用户根本不知道是哪一步缺的。
             # 这里提前记下来, 随添加结果一起回给界面。
-            missing = [k for k in ACCOUNT_REQUIRED if not acc.get(k)]
+            missing = account_missing_fields(acc)
             if missing:
                 acc["incompleteFields"] = ",".join(missing)
             try:

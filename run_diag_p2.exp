@@ -1,0 +1,32 @@
+#!/usr/bin/expect -f
+set timeout 120
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set deploy_dir "/root/cok-deploy"
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    /Users/a1234/workspace/me/cok/diag_p2.sh $user@$host:/tmp/diag_p2.sh
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "bash /tmp/diag_p2.sh 2>&1\r"
+expect -re "root@.*(#|\\$) "
+
+send "echo '=== 各账号 settings 开关 ==='; python3 /tmp/diag_all_ledger.py 2>&1 | sed -n '/各账号关键开关/,\$p' | head -20\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof
