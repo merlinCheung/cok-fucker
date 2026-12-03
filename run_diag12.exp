@@ -1,0 +1,14 @@
+#!/usr/bin/expect -f
+set timeout 15
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o ConnectTimeout=8 -p $port $user@$host "cat /proc/1078844/status 2>/dev/null | grep -E 'Threads|VmRSS'; echo S; ps -eLf 2>/dev/null | grep -c 1078844; echo P; ss -s 2>/dev/null | head -5; echo DONE"
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "DONE" { }
+    timeout { puts "TIMEOUT"; exit 1 }
+    eof { }
+}
+expect eof

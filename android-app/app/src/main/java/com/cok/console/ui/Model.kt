@@ -364,6 +364,11 @@ data class ShieldAutoRefresh(
     val lastNote: String = "",
     /** waiting / success / failed。 */
     val lastResult: String = "",
+    /**
+     * 每个槽位里配了什么道具(人类可读), 给选择器显示, 免得用户看不懂"槽位 N"。
+     * 形如 "槽位 1 · 战争守护8小时 ×3"; 空槽是 "槽位 3 · (空)"。
+     */
+    val slotLabels: List<String> = emptyList(),
 )
 
 data class QueueStatus(

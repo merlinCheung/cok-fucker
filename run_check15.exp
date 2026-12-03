@@ -1,0 +1,14 @@
+#!/usr/bin/expect -f
+set timeout 12
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o ConnectTimeout=8 -p $port $user@$host "sed -n '443,452p' /root/cok-deploy/cok/resources/cok_webui.html; echo DONE"
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "DONE" { }
+    timeout { puts "TIMEOUT"; exit 1 }
+    eof { }
+}
+expect eof

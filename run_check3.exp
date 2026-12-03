@@ -1,0 +1,17 @@
+#!/usr/bin/expect -f
+set timeout 15
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o ConnectTimeout=10 -p $port $user@$host
+expect { "password:" { send "$pass\r" } }
+expect -re "root@.*# "
+send "grep -n shield_refresh_tick /root/cok-deploy/cok/core/cok_tasks.py\r"
+expect -re "root@.*# "
+send "sed -n '281,286p' /root/cok-deploy/cok/core/cok_tasks.py\r"
+expect -re "root@.*# "
+send "curl -s http://127.0.0.1:8770/ | grep -c shieldAutoRefreshSlotHint\r"
+expect -re "root@.*# "
+send "exit\r"
+expect eof

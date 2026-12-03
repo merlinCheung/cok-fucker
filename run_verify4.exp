@@ -1,0 +1,14 @@
+#!/usr/bin/expect -f
+set timeout 15
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o ConnectTimeout=10 -p $port $user@$host "sed -n '281,285p' /root/cok-deploy/cok/core/cok_tasks.py; echo DONE"
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "DONE" { }
+    timeout { puts "TIMEOUT"; exit 1 }
+    eof { }
+}
+expect eof

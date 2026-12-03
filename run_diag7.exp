@@ -1,0 +1,14 @@
+#!/usr/bin/expect -f
+set timeout 20
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o ConnectTimeout=8 -p $port $user@$host "curl -s -o /dev/null -w 'lean: HTTP=%{http_code} time=%{time_total}s\n' 'http://cok.xhaier.cn/api/state?lean=1&t=NEU_CFJaUCvx-ogmScbHKAnk' 2>&1; echo A; curl -s -o /dev/null -w 'full: HTTP=%{http_code} time=%{time_total}s\n' 'http://cok.xhaier.cn/api/state?t=NEU_CFJaUCvx-ogmScbHKAnk' 2>&1; echo B; echo DONE"
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "DONE" { }
+    timeout { puts "TIMEOUT"; exit 1 }
+    eof { }
+}
+expect eof

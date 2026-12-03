@@ -275,12 +275,14 @@ def register_default_tasks():
                   every=300, period="none", write=False))
     # ★ 保护罩「快到期自动续时」(2026-11-25): 定时检查罩的剩余时间,
     #   低于用户阈值就自动用背包里的保护罩道具续上。
-    #   间隔默认 300 秒(5 分钟); 用户可以在「定时任务」里覆盖得更密。
+    #   间隔默认 60 秒 —— 用户报"快到期了不自动续"的根因就是 300 秒太疏:
+    #   罩只剩 1 分钟时, 要干等到下一个 5 分钟跳点才续, 罩早就掉了。
+    #   一条 show.status.item 只读、极轻, 1 分钟一跳没有压力。
     #   ⚠️ managed=False: 闸门与记账在 tick 体内自理(跟其它 tick 同构)——
     #   这个任务是"按需续时"(不是每天一次), 用 daily 账本会把第二天挡掉。
     task(TaskSpec(key="shield_refresh_tick", label="保护罩自动续时",
                   fn=task_fn("保护罩自动续时", lambda eng: eng._shield_refresh_tick()),
-                  every=300,
+                  every=60,
                   enabled_key="shieldAutoRefresh", write=True,
                   period="none", managed=False))
     return REGISTRY

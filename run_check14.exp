@@ -1,0 +1,14 @@
+#!/usr/bin/expect -f
+set timeout 12
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o ConnectTimeout=8 -p $port $user@$host "grep -c shieldAutoRefreshSlotHint /root/cok-deploy/cok/resources/cok_webui.html; echo H; grep -c shieldAutoRefreshSlotHint /root/cok-deploy/cok/resources/cok_webui.js; echo J; stat -c %Y /root/cok-deploy/cok/resources/cok_webui.html; echo T1; stat -c %Y /root/cok-deploy/cok/resources/cok_webui.js; echo T2; echo DONE"
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "DONE" { }
+    timeout { puts "TIMEOUT"; exit 1 }
+    eof { }
+}
+expect eof

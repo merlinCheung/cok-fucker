@@ -1,0 +1,29 @@
+#!/usr/bin/expect -f
+set timeout 60
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "grep -n 'every=' /root/cok-deploy/cok/core/cok_tasks.py | grep -A1 shield\r"
+expect -re "root@.*(#|\\$) "
+
+send "grep -n 'slot_labels' /root/cok-deploy/cok/core/cok_engine.py | head -5\r"
+expect -re "root@.*(#|\\$) "
+
+send "grep -n 'shieldAutoRefreshSlotHint' /root/cok-deploy/cok/resources/cok_webui.js\r"
+expect -re "root@.*(#|\\$) "
+
+send "systemctl is-active cok-console\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

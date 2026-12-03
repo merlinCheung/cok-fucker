@@ -4300,6 +4300,48 @@ class Engine(object):
         spec = str(self.settings.get("shieldAutoRefreshSpec") or "").strip()
         return on, before, slot, spec
 
+    def _shield_slot_labels(self):
+        """每个一键 buff 槽位的**人类可读**说明, 给页面/安卓端选择用。
+
+        用户报"槽位 1 槽位 2 看不懂": 槽位号是游戏里的编队预设编号, 光看数字
+        根本不知道里面配了什么道具。这里把每个槽位翻译成:
+            "槽位 1 · 战争守护8小时 ×3"   (配了道具, 有库存)
+            "槽位 2 · 战争守护24小时(库存0!)" (配了但没货, 开罩会静默失败)
+            "槽位 3 · (空)"               (没配, 用它会白续一次)
+
+        ⚠️ 必须用**缓存** `self.shield_state`, 不能调 `_shield_slots()`:
+        后者会发 `show.status.item` + `onekeybuff.get` 两条命令, 而本方法被
+        `_shield_refresh_state()` 调用, 后者又在 `snapshot()` 里被调用 ——
+        snapshot 跑在 HTTP 线程, 此时后台轮询线程正持 op_lock 占着连接,
+        HTTP 线程再发命令会**阻塞等 op_lock**, 表现就是 `/api/state` 一直 pending。
+        (2026-12-02 线上事故根因)
+        """
+        out = []
+        st = getattr(self, "shield_state", None) or {}
+        if st.get("error"):
+            return out
+        for s in (st.get("slots") or []):
+            try:
+                idx = int(s.get("type") or 0)
+            except (TypeError, ValueError):
+                continue
+            items = s.get("items") or []
+            if not items:
+                label = "槽位 %d · (空)" % idx
+            else:
+                parts = []
+                for it in items:
+                    nm = it.get("name") or ("道具 " + str(it.get("id")))
+                    if it.get("no_stock"):
+                        parts.append("%s(库存0!)" % nm)
+                    else:
+                        parts.append("%s ×%s" % (nm, it.get("num")))
+                label = "槽位 %d · %s" % (idx, " / ".join(parts))
+            out.append({"slot": idx, "label": label,
+                        "empty": not items,
+                        "no_stock": any(bool(it.get("no_stock")) for it in items)})
+        return out
+
     def _shield_refresh_state(self):
         """自动续时的可观测状态(给页面/安卓端显示)。"""
         on, before, slot, spec = self._shield_refresh_config()
@@ -4319,6 +4361,8 @@ class Engine(object):
             "last_at": int(st.get("last_at") or 0),
             "last_note": str(st.get("last_note") or ""),
             "last_result": str(st.get("last_result") or ""),
+            # 每个槽位里配了什么道具(人类可读), 给选择下拉用
+            "slot_labels": self._shield_slot_labels(),
         })
         return st
 

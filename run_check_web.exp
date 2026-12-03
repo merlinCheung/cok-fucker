@@ -1,0 +1,14 @@
+#!/usr/bin/expect -f
+set timeout 15
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o ConnectTimeout=10 -p $port $user@$host "echo '--- cok_tasks.py every ---'; grep -n 'every=' /root/cok-deploy/cok/core/cok_tasks.py | grep -A2 shield; echo '--- webui.js slot hint ---'; grep -n 'shieldAutoRefreshSlotHint' /root/cok-deploy/cok/resources/cok_webui.js; echo '--- webui.html slot hint ---'; grep -n 'shieldAutoRefreshSlotHint' /root/cok-deploy/cok/resources/cok_webui.html; echo '--- service ---'; systemctl is-active cok-console; echo DONE"
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "DONE" { }
+    timeout { puts "TIMEOUT"; exit 1 }
+    eof { }
+}
+expect eof

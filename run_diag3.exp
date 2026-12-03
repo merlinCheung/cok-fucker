@@ -1,0 +1,14 @@
+#!/usr/bin/expect -f
+set timeout 15
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o ConnectTimeout=8 -p $port $user@$host "curl -s -o /dev/null -w 'state: HTTP=%{http_code} time=%{time_total}s\n' 'http://127.0.0.1:8770/api/state?t=NEU_CFJaUCvx-ogmScbHKAnk'; echo A; curl -s -o /dev/null -w 'state lean: HTTP=%{http_code} time=%{time_total}s\n' 'http://127.0.0.1:8770/api/state?lean=1&t=NEU_CFJaUCvx-ogmScbHKAnk'; echo B; echo DONE"
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "DONE" { }
+    timeout { puts "TIMEOUT"; exit 1 }
+    eof { }
+}
+expect eof

@@ -427,6 +427,14 @@ internal object SnapshotParser {
             leftSeconds = shieldAutoRefreshJson.optLong("left_seconds").coerceAtLeast(0L),
             lastNote = shieldAutoRefreshJson.optString("last_note"),
             lastResult = shieldAutoRefreshJson.optString("last_result"),
+            slotLabels = shieldAutoRefreshJson.optJSONArray("slot_labels")?.let { arr ->
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.isNotEmpty()) add(s)
+                    }
+                }
+            }.orEmpty(),
         )
         val queues = json.optJSONArray("queues")?.let { array ->
             buildList {

@@ -412,8 +412,8 @@ def test_advance_then_nothing_due():
     now = 1000.0
     want_watch, due = eng._due_work(now)
     eng._advance_schedule(now, want_watch, due)
-    # 100 秒后(< interval 300 且 < every 300)
-    w2, d2 = eng._due_work(now + 100)
+    # 5 秒后(< 最短任务间隔 60 且 < interval 300)
+    w2, d2 = eng._due_work(now + 5)
     check("watchers 未到期", w2 is False)
     check("任务未到期", len(d2) == 0, "due=%d" % len(d2))
     # 到 300 秒后重新到期

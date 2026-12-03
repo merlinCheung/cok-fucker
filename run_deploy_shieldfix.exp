@@ -1,0 +1,34 @@
+#!/usr/bin/expect -f
+set timeout 120
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set local_dir "/Users/a1234/workspace/me/cok"
+
+spawn scp -P $port -o StrictHostKeyChecking=no -o PreferredAuthentications=password \
+    $local_dir/cok/core/cok_engine.py \
+    $local_dir/cok/core/cok_tasks.py \
+    $local_dir/cok/resources/cok_webui.html \
+    $local_dir/cok/resources/cok_webui.js \
+    /tmp/deploy_shield_fix.sh \
+    $user@$host:/tmp/
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "100%" { exp_continue }
+    eof {}
+}
+
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -p $port $user@$host
+expect {
+    "password:" { send "$pass\r" }
+    timeout { puts "SSH 连接超时"; exit 1 }
+    eof { puts "SSH 连接失败"; exit 1 }
+}
+expect -re "root@.*(#|\\$) "
+
+send "bash /tmp/deploy_shield_fix.sh 2>&1\r"
+expect -re "root@.*(#|\\$) "
+
+send "exit\r"
+expect eof

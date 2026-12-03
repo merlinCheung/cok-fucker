@@ -24,6 +24,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -915,15 +917,43 @@ private fun SafetyCard(
                 valueText = if (autoRefreshMinutes == 0) "不启用" else "$autoRefreshMinutes 分钟",
             )
             Spacer(Modifier.height(8.dp))
-            NumericStepper(
-                "用哪个槽位",
-                autoRefreshSlot,
-                0,
-                3,
-                1,
-                { autoRefreshSlot = it },
-                valueText = if (autoRefreshSlot == 0) "跟随开罩槽位" else "槽位 $autoRefreshSlot",
-            )
+            // 槽位选择: 显示每个槽位里配了什么道具(道具名 ×数量),
+            // 不再只显示"槽位 N" —— 用户看不懂槽位号是什么意思。
+            val slotLabels = autoRefresh.slotLabels
+            var slotMenuOpen by remember { mutableStateOf(false) }
+            val slotText = if (autoRefreshSlot == 0) "跟随开罩槽位"
+            else slotLabels.getOrNull(autoRefreshSlot - 1) ?: "槽位 $autoRefreshSlot"
+            Box {
+                OutlinedButton(
+                    onClick = { slotMenuOpen = true },
+                    enabled = !savingShieldAutoRefresh && busy == null,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("用哪个槽位", fontSize = 12.sp, color = CokPalette.dim)
+                        Spacer(Modifier.width(8.dp))
+                        Text(slotText, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1)
+                        Text("▾", fontSize = 11.sp, color = CokPalette.dim)
+                    }
+                }
+                DropdownMenu(expanded = slotMenuOpen, onDismissRequest = { slotMenuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("跟随开罩槽位（用网页「开启保护罩」那个槽位）", fontSize = 13.sp) },
+                        onClick = { autoRefreshSlot = 0; slotMenuOpen = false },
+                    )
+                    for (i in 1..3) {
+                        val label = slotLabels.getOrNull(i - 1) ?: "槽位 $i"
+                        DropdownMenuItem(
+                            text = { Text(label, fontSize = 13.sp) },
+                            onClick = { autoRefreshSlot = i; slotMenuOpen = false },
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(10.dp))
             OutlinedButton(
                 onClick = { onSaveShieldAutoRefresh(autoRefreshOn, autoRefreshMinutes, autoRefreshSlot) },

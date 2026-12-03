@@ -1,0 +1,14 @@
+#!/usr/bin/expect -f
+set timeout 15
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o ConnectTimeout=8 -p $port $user@$host "nginx -t 2>&1; echo S; systemctl is-active nginx 2>&1 || service nginx status 2>&1 | head -3; echo N; curl -s -o /dev/null -w 'domain: HTTP=%{http_code} time=%{time_total}s\n' 'http://cok.xhaier.cn/' 2>&1; echo D; curl -sI 'http://cok.xhaier.cn/' 2>&1 | head -10; echo DONE"
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "DONE" { }
+    timeout { puts "TIMEOUT"; exit 1 }
+    eof { }
+}
+expect eof

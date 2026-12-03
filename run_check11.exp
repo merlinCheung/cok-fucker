@@ -1,0 +1,15 @@
+#!/usr/bin/expect -f
+set timeout 12
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+set cmd {curl -s http://127.0.0.1:8770/ 2>/dev/null | grep -o webui.js}
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o ConnectTimeout=8 -p $port $user@$host $cmd
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "webui.js" { }
+    timeout { puts "TIMEOUT"; exit 1 }
+    eof { }
+}
+expect eof

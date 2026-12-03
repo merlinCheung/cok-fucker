@@ -1,0 +1,14 @@
+#!/usr/bin/expect -f
+set timeout 15
+set host "111.229.48.195"
+set port 22
+set user "root"
+set pass "Zym22692762\$\$"
+spawn ssh -o PreferredAuthentications=password -o StrictHostKeyChecking=no -o ConnectTimeout=8 -p $port $user@$host "systemctl is-active cok-console; echo S; curl -s -o /dev/null -w 'HTTP=%{http_code} time=%{time_total}s\n' http://127.0.0.1:8770/; echo C; journalctl -u cok-console --no-pager -n 30 2>&1 | tail -30; echo DONE"
+expect {
+    "password:" { send "$pass\r"; exp_continue }
+    "DONE" { }
+    timeout { puts "TIMEOUT"; exit 1 }
+    eof { }
+}
+expect eof

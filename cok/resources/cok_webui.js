@@ -1539,6 +1539,36 @@ function renderShield(st){
       ar.innerHTML=txt;
     }
   }
+  // 槽位下拉: 把"槽位 N"翻译成里面配了什么道具, 免得用户看不懂。
+  // 数据来自后端 auto_refresh.slot_labels(读 onekeybuff.get)。
+  const arSlot=$('selShieldAutoRefreshSlot');
+  if(arSlot){
+    const labels=(sh.auto_refresh||{}).slot_labels||[];
+    const cur=arSlot.value;
+    arSlot.innerHTML='<option value="0">跟随开罩槽位</option>'
+      +labels.map(l=>'<option value="'+esc(l.slot)+'">'+esc(l.label)+'</option>').join('');
+    // 后端没给全 1/2/3(比如还没拉到槽位)时, 补上裸槽位号, 保证能选
+    for(let i=1;i<=3;i++){
+      if(!labels.some(l=>String(l.slot)===String(i)))
+        arSlot.innerHTML+='<option value="'+i+'">槽位 '+i+'</option>';
+    }
+    if(cur) arSlot.value=cur;
+  }
+  // 当前选中槽位的详情(空槽/库存0 的警示), 放在下拉下面
+  const arSlotHint=$('shieldAutoRefreshSlotHint');
+  if(arSlotHint){
+    const labels=(sh.auto_refresh||{}).slot_labels||[];
+    const sel=String(arSlot.value||'0');
+    if(sel==='0'){
+      arSlotHint.textContent='跟随开罩槽位 = 用你网页「开启保护罩」时选的那个槽位';
+    }else{
+      const hit=labels.find(l=>String(l.slot)===sel);
+      if(!hit) arSlotHint.textContent='';
+      else if(hit.empty) arSlotHint.innerHTML='<span style="color:#e5484d">这个槽位还没配道具 —— 自动续时会静默失败, 请先配好</span>';
+      else if(hit.no_stock) arSlotHint.innerHTML='<span style="color:#e5484d">这个槽位的道具库存为 0 —— 续时会失败</span>';
+      else arSlotHint.textContent=hit.label.replace(/^槽位 \d+ · /,'用: ');
+    }
+  }
 }
 
 /* 港口(码头航海贸易) */
